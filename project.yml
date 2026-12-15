@@ -1,0 +1,58 @@
+name: Hush
+options:
+  bundleIdPrefix: com.hyder
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "27.3"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: YES
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "Apple Development"
+    DEVELOPMENT_TEAM: K554G79ZZY
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+packages:
+  FluidAudioShim:
+    path: Packages/FluidAudioShim
+
+targets:
+  Hush:
+    type: application
+    platform: macOS
+    sources:
+      - path: Hush
+        excludes:
+          - Resources/Info.plist
+          - Resources/Hush.entitlements
+    dependencies:
+      - package: FluidAudioShim
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hyder.Hush
+        PRODUCT_NAME: Hush
+        INFOPLIST_FILE: Hush/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Hush/Resources/Hush.entitlements
+        ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
+        COMBINE_HIDPI_IMAGES: YES
+    scheme:
+      testTargets:
+        - HushTests
+
+  HushTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: HushTests
+    dependencies:
+      - target: Hush
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hyder.HushTests
+        GENERATE_INFOPLIST_FILE: YES
