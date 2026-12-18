@@ -255,6 +255,8 @@ public final class ModelManager {
 
     private let session: URLSession
     private var activeTask: Task<Void, Never>?
+    private var activeDownloadTask: Task<Void, Error>?
+    private var activeDownloadID: UUID?
 
     public static var defaultModelsRootDirectory: URL {
         let appSupport = FileManager.default.urls(
@@ -319,7 +321,10 @@ public final class ModelManager {
             return
         }
 
-        activeTask?.cancel()
+        cancelDownload()
+
+        let downloadID = UUID()
+        activeDownloadID = downloadID
 
         let root = modelsRootDirectory
         let asr = asrManifest
@@ -328,12 +333,14 @@ public final class ModelManager {
 
         let updateProgress: @Sendable (Double, String) -> Void = { [weak self] progress, fileName in
             Task { @MainActor [weak self] in
-                self?.state = .downloading(progress: progress, currentFile: fileName)
+                guard let self, self.activeDownloadID == downloadID else { return }
+                self.state = .downloading(progress: progress, currentFile: fileName)
             }
         }
         let updateVerifying: @Sendable () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
-                self?.state = .verifying
+                guard let self, self.activeDownloadID == downloadID else { return }
+                self.state = .verifying
             }
         }
 
@@ -403,11 +410,19 @@ public final class ModelManager {
             }
         }
 
+        activeDownloadTask = task
         let wrapper = Task { [weak self] in
             do {
-                try await task.value
+                try await withTaskCancellationHandler {
+                    try await task.value
+                } onCancel: {
+                    task.cancel()
+                }
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.activeDownloadID == downloadID else { return }
+                    self.activeDownloadID = nil
+                    self.activeDownloadTask = nil
+                    self.activeTask = nil
                     self.state = .ready(
                         asrDirectory: self.asrModelDirectory,
                         vadModelDirectory: self.vadModelDirectory
@@ -415,11 +430,19 @@ public final class ModelManager {
                 }
             } catch is CancellationError {
                 await MainActor.run {
-                    self?.state = .idle
+                    guard let self, self.activeDownloadID == downloadID else { return }
+                    self.activeDownloadID = nil
+                    self.activeDownloadTask = nil
+                    self.activeTask = nil
+                    self.state = .idle
                 }
             } catch {
                 await MainActor.run {
-                    self?.state = .failed(error.localizedDescription)
+                    guard let self, self.activeDownloadID == downloadID else { return }
+                    self.activeDownloadID = nil
+                    self.activeDownloadTask = nil
+                    self.activeTask = nil
+                    self.state = .failed(error.localizedDescription)
                 }
             }
         }
@@ -428,6 +451,9 @@ public final class ModelManager {
     }
 
     public func cancelDownload() {
+        activeDownloadID = nil
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
         activeTask?.cancel()
         activeTask = nil
         state = .idle

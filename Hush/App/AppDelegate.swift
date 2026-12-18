@@ -1,7 +1,8 @@
 import AppKit
 
 /// Coordinates macOS application lifecycle: keeps Hush alive after `⌘W` closes the main window,
-/// reopens the window from the menu bar or Dock, and tears down resources cleanly on `⌘Q`.
+/// reopens the window from the menu bar or Dock, starts dictation pipelines safely, and tears down
+/// resources cleanly on `⌘Q`.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let appState: AppState = {
@@ -12,7 +13,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
     private var openMainWindowAction: (() -> Void)?
     private var openSettingsAction: (() -> Void)?
-    private var windowObservers: [any NSObjectProtocol] = []
+    private var isObservingWindowLifecycle = false
+    private var hasCompletedEngineUnload = false
+    private var isUnloadingForTermination = false
 
     func registerWindowActions(
         openMainWindow: @escaping () -> Void,
@@ -36,9 +39,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
         controller.install()
-        appState.registerResource(appState.audioCaptureService)
+
+        // Register in dependency order so reverse teardown stops coordinator & hotkey first,
+        // flushes clipboard restore & audio capture, then dismisses HUD and status bar.
         appState.registerResource(controller)
+        appState.registerResource(appState.hudController)
+        appState.registerResource(appState.textInsertionService)
+        appState.registerResource(appState.audioCaptureService)
+        appState.registerResource(appState.hotkeyService)
+        appState.registerResource(appState.dictationCoordinator)
         self.statusBarController = controller
+
+        appState.dictationCoordinator.start()
+        appState.hotkeyService.startIfAuthorized(allowListenOnlyFallback: false)
 
         _ = appState.modelManager.checkLocalAvailability()
         Task { @MainActor [weak self] in
@@ -58,16 +71,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        for observer in windowObservers {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        windowObservers.removeAll()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        appState.dictationCoordinator.cancelForQuit()
         appState.tearDownResources()
-        let speechEngine = appState.speechEngine
-        Task {
-            await speechEngine.unload()
+
+        if hasCompletedEngineUnload || appState.speechEngineState == .unloaded {
+            return .terminateNow
         }
+
+        if !isUnloadingForTermination {
+            isUnloadingForTermination = true
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                    return
+                }
+                await self.appState.unloadSpeechModels()
+                self.hasCompletedEngineUnload = true
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if isObservingWindowLifecycle {
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+            center.removeObserver(self, name: NSWindow.didBecomeMainNotification, object: nil)
+            isObservingWindowLifecycle = false
+        }
+        appState.dictationCoordinator.cancelForQuit()
+        appState.tearDownResources()
     }
 
     func openMainWindow() {
@@ -101,35 +136,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func observeMainWindowLifecycle() {
+        guard !isObservingWindowLifecycle else { return }
         let center = NotificationCenter.default
-        let closeObserver = center.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            guard let window = notification.object as? NSWindow,
-                  window.identifier?.rawValue == "main" else {
-                return
-            }
-            Task { @MainActor [weak self] in
-                self?.appState.isMainWindowOpen = false
-            }
-        }
+        center.addObserver(
+            self,
+            selector: #selector(handleWindowWillClose(_:)),
+            name: NSWindow.willCloseNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleWindowDidBecomeMain(_:)),
+            name: NSWindow.didBecomeMainNotification,
+            object: nil
+        )
+        isObservingWindowLifecycle = true
+    }
 
-        let mainObserver = center.addObserver(
-            forName: NSWindow.didBecomeMainNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            guard let window = notification.object as? NSWindow,
-                  window.identifier?.rawValue == "main" else {
-                return
-            }
-            Task { @MainActor [weak self] in
-                self?.appState.isMainWindowOpen = true
-            }
+    @objc private func handleWindowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              window.identifier?.rawValue == "main" else {
+            return
         }
+        appState.isMainWindowOpen = false
+    }
 
-        windowObservers = [closeObserver, mainObserver]
+    @objc private func handleWindowDidBecomeMain(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              window.identifier?.rawValue == "main" else {
+            return
+        }
+        appState.isMainWindowOpen = true
     }
 }

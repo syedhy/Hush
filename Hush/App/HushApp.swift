@@ -8,7 +8,7 @@ struct HushApp: App {
         Window("Hush", id: "main") {
             MainWindowView(appState: appDelegate.appState, appDelegate: appDelegate)
         }
-        .defaultSize(width: 780, height: 520)
+        .defaultSize(width: 780, height: 640)
 
         Settings {
             SettingsPlaceholderView()

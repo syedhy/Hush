@@ -85,6 +85,7 @@ public struct TranscriptionResult: Sendable, Equatable {
 public enum SpeechEngineError: Error, LocalizedError, Sendable, Equatable {
     case notLoaded
     case alreadyLoading
+    case alreadyTranscribing
     case invalidAudioData(String)
     case modelFilesMissing(String)
     case modelLoadFailed(String)
@@ -96,6 +97,8 @@ public enum SpeechEngineError: Error, LocalizedError, Sendable, Equatable {
             return "Speech models are not loaded."
         case .alreadyLoading:
             return "Speech models are already loading."
+        case .alreadyTranscribing:
+            return "A transcription is already in progress."
         case let .invalidAudioData(reason):
             return "Invalid audio data: \(reason)"
         case let .modelFilesMissing(details):
@@ -118,5 +121,12 @@ public protocol SpeechEngine: Sendable {
 
     func loadModels(asrDirectory: URL, vadModelDirectory: URL) async throws
     func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionResult
+    func transcribePartial(_ request: TranscriptionRequest) async throws -> TranscriptionResult
     func unload() async
+}
+
+public extension SpeechEngine {
+    func transcribePartial(_ request: TranscriptionRequest) async throws -> TranscriptionResult {
+        try await transcribe(request)
+    }
 }

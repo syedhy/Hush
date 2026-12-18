@@ -1,5 +1,6 @@
 import Accelerate
 import AVFoundation
+import CoreAudio
 import os
 import XCTest
 @testable import Hush
@@ -47,11 +48,20 @@ final class AudioCaptureTests: XCTestCase {
     }
 
     func testFinalizeSamplesRejectsSubThresholdRMSBuffer() {
-        let quietSamples = [Float](repeating: 0.0005, count: 8_000) // RMS 0.0005 < 0.002
+        let quietSamples = [Float](repeating: 0.0001, count: 8_000) // RMS 0.0001 < 0.0005
 
         XCTAssertThrowsError(try AudioCaptureService.finalizeSamples(quietSamples)) { error in
             XCTAssertEqual(error as? AudioCaptureError, .emptyOrSilent)
         }
+    }
+
+    func testFinalizeSamplesAcceptsQuietMicrophoneAboveThreshold() throws {
+        XCTAssertEqual(AudioCaptureService.minimumRMSThreshold, 0.0005, accuracy: 1e-6)
+        let quietSpeechSamples = [Float](repeating: 0.0008, count: 8_000) // RMS 0.0008 >= 0.0005
+
+        let finalized = try AudioCaptureService.finalizeSamples(quietSpeechSamples)
+        XCTAssertEqual(finalized.samples.count, 8_000)
+        XCTAssertEqual(finalized.rms, 0.0008, accuracy: 0.0001)
     }
 
     func testResampleBufferConverts48kHzStereoTo16kHzMono() throws {
@@ -124,16 +134,19 @@ final class AudioCaptureTests: XCTestCase {
     func testCancelRecordingResetsStateAndMetersCleanly() {
         let service = AudioCaptureService()
         XCTAssertEqual(service.state, .idle)
+        XCTAssertFalse(service.hasReceivedAudioFrames)
 
         service.cancelRecording()
 
         XCTAssertEqual(service.state, .idle)
+        XCTAssertFalse(service.hasReceivedAudioFrames)
         XCTAssertEqual(service.recordingDuration, 0)
         XCTAssertEqual(service.currentRMS, 0)
         XCTAssertEqual(service.currentPeak, 0)
 
         service.stopAndCleanUp()
         XCTAssertEqual(service.state, .idle)
+        XCTAssertFalse(service.hasReceivedAudioFrames)
     }
 
     func testMicrophoneAuthorizationStatusMapping() {
@@ -174,12 +187,649 @@ final class AudioCaptureTests: XCTestCase {
             expectation.fulfill()
         }
 
+        struct UncheckedTapPayload: @unchecked Sendable {
+            let tapBlock: AVAudioNodeTapBlock
+            let buffer: AVAudioPCMBuffer
+            let time: AVAudioTime
+        }
+        let payload = UncheckedTapPayload(
+            tapBlock: tapBlock,
+            buffer: buffer,
+            time: AVAudioTime(sampleTime: 0, atRate: 48_000)
+        )
+
         DispatchQueue(label: "com.hyder.HushTests.audioTap").async {
-            tapBlock(buffer, AVAudioTime(sampleTime: 0, atRate: 48_000))
+            payload.tapBlock(payload.buffer, payload.time)
         }
 
         wait(for: [expectation], timeout: 2.0)
         let count = lock.withLock { $0.samples.count }
         XCTAssertGreaterThan(count, 0)
     }
+
+    func testTapBlockMetersUpdateFromFirstBufferAndPreservePeakAcrossThrottledBuffers() throws {
+        let sourceFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)
+        )
+        let targetFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        )
+        let converter = try XCTUnwrap(AVAudioConverter(from: sourceFormat, to: targetFormat))
+
+        func makeBuffer(amplitude: Float) throws -> AVAudioPCMBuffer {
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: 1_024))
+            buffer.frameLength = 1_024
+            let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+            for i in 0 ..< 1_024 {
+                channel[i] = amplitude * sin(2 * .pi * 440 * Float(i) / 48_000)
+            }
+            return buffer
+        }
+
+        let quietBuffer = try makeBuffer(amplitude: 0.05)
+        let loudBuffer = try makeBuffer(amplitude: 0.60)
+        let mediumBuffer = try makeBuffer(amplitude: 0.15)
+        let time = AVAudioTime(sampleTime: 0, atRate: 48_000)
+
+        let emissionsLock = OSAllocatedUnfairLock(initialState: [(becameReady: Bool, rms: Float, peak: Float)]())
+        let bufferLock = OSAllocatedUnfairLock(initialState: CaptureBufferState())
+        let context = TapResamplingContext(converter: converter, targetFormat: targetFormat)
+
+        let tapBlock = AudioCaptureService.makeTapBlock(
+            tapContext: context,
+            lock: bufferLock
+        ) { becameReady, _, rms, peak in
+            emissionsLock.withLock { $0.append((becameReady, rms, peak)) }
+        }
+
+        // First buffer emits immediately.
+        tapBlock(quietBuffer, time)
+        // Second buffer arrives within < 33ms: throttled, but loud peak is accumulated.
+        tapBlock(loudBuffer, time)
+
+        var emissions = emissionsLock.withLock { $0 }
+        XCTAssertEqual(emissions.count, 1)
+        XCTAssertTrue(emissions[0].becameReady)
+
+        // Advance past meterUpdateIntervalSeconds and send medium buffer; accumulated loud peak is emitted.
+        Thread.sleep(forTimeInterval: AudioCaptureService.meterUpdateIntervalSeconds + 0.01)
+        tapBlock(mediumBuffer, time)
+
+        emissions = emissionsLock.withLock { $0 }
+        XCTAssertEqual(emissions.count, 2)
+        XCTAssertFalse(emissions[1].becameReady)
+        XCTAssertGreaterThan(emissions[1].peak, 0.35)
+    }
+
+    func testStopRecordingAsyncWhenIdleThrowsInterruptedWithoutCorruptingState() async {
+        let service = AudioCaptureService()
+        XCTAssertEqual(service.state, .idle)
+
+        do {
+            _ = try await service.stopRecordingAsync()
+            XCTFail("Expected stopRecordingAsync() on idle service to throw")
+        } catch let error as AudioCaptureError {
+            XCTAssertEqual(error, .interrupted("No active recording to stop."))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(service.state, .idle)
+    }
+
+    func testTapBlockDynamicallyReplacesConverterWhenBufferFormatChanges() throws {
+        let initialFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)
+        )
+        let targetFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        )
+        let initialConverter = try XCTUnwrap(AVAudioConverter(from: initialFormat, to: targetFormat))
+        let lock = OSAllocatedUnfairLock(initialState: CaptureBufferState())
+        let context = TapResamplingContext(converter: initialConverter, targetFormat: targetFormat)
+
+        let tapBlock = AudioCaptureService.makeTapBlock(
+            tapContext: context,
+            lock: lock
+        ) { _, _, _, _ in }
+
+        // Simulate AirPods SCO switch delivering 16 kHz mono buffer while tap originally had 48 kHz stereo converter.
+        let scoFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        )
+        let scoBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: scoFormat, frameCapacity: 1_600))
+        scoBuffer.frameLength = 1_600
+        let scoChannel = try XCTUnwrap(scoBuffer.floatChannelData?[0])
+        for i in 0 ..< 1_600 {
+            scoChannel[i] = 0.1 * sin(2 * .pi * 440 * Float(i) / 16_000)
+        }
+
+        tapBlock(scoBuffer, AVAudioTime(sampleTime: 0, atRate: 16_000))
+
+        XCTAssertEqual(context.converter.inputFormat.sampleRate, 16_000)
+        XCTAssertEqual(context.converter.inputFormat.channelCount, 1)
+        let accumulatedCount = lock.withLock { $0.samples.count }
+        XCTAssertEqual(accumulatedCount, 1_600)
+    }
+
+    func testSnapshotSamplesReadsNonDestructivelyWhileRecording() async throws {
+        let dummyEngine = SendableDummyEngineObject()
+        let lockBox = OSAllocatedUnfairLock<OSAllocatedUnfairLock<CaptureBufferState>?>(initialState: nil)
+
+        let service = AudioCaptureService(
+            authorizationStatusProvider: { .authorized },
+            engineStarter: { lock, onMeterUpdate in
+                lockBox.withLock { $0 = lock }
+                lock.withLock { state in
+                    state.samples = [Float](repeating: 0.05, count: 6_400)
+                    state.hasReceivedFirstValidBuffer = true
+                }
+                onMeterUpdate(true, 0.4, 0.05, 0.05)
+                return (AudioEngineHandle(observedObject: dummyEngine, onStop: {}), "Mock Mic")
+            }
+        )
+
+        try await service.startRecordingAsync()
+        await Task.yield()
+
+        let firstSnapshot = service.snapshotSamples()
+        let secondSnapshot = service.snapshotSamples()
+        XCTAssertEqual(firstSnapshot.count, 6_400)
+        XCTAssertEqual(secondSnapshot.count, 6_400)
+
+        let finalized = try await service.stopRecordingAsync()
+        XCTAssertEqual(finalized.samples.count, 6_400)
+        XCTAssertTrue(service.snapshotSamples().isEmpty)
+    }
+
+    func testConfigurationChangeRestartsEngineAndPreservesBufferedSamples() async throws {
+        let firstEngineObject = SendableDummyEngineObject()
+        let secondEngineObject = SendableDummyEngineObject()
+        let startCount = OSAllocatedUnfairLock(initialState: 0)
+        let stopCount = OSAllocatedUnfairLock(initialState: 0)
+        let activeLock = OSAllocatedUnfairLock<OSAllocatedUnfairLock<CaptureBufferState>?>(initialState: nil)
+        let activeMeter = OSAllocatedUnfairLock<(@Sendable (Bool, TimeInterval, Float, Float) -> Void)?>(initialState: nil)
+
+        let service = AudioCaptureService(
+            authorizationStatusProvider: { .authorized },
+            engineStarter: { lock, onMeterUpdate in
+                activeLock.withLock { $0 = lock }
+                activeMeter.withLock { $0 = onMeterUpdate }
+                let callNumber = startCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if callNumber == 1 {
+                    let handle = AudioEngineHandle(observedObject: firstEngineObject) {
+                        stopCount.withLock { $0 += 1 }
+                    }
+                    return (handle, "AirPods Pro (A2DP)")
+                } else {
+                    let handle = AudioEngineHandle(observedObject: secondEngineObject) {
+                        stopCount.withLock { $0 += 1 }
+                    }
+                    return (handle, "AirPods Pro (HFP)")
+                }
+            },
+            configChangeRetryDelay: .zero
+        )
+
+        try await service.startRecordingAsync()
+        await Task.yield()
+
+        // Append initial samples before Bluetooth SCO configuration change.
+        activeLock.withLock { $0 }?.withLock { state in
+            state.samples.append(contentsOf: [Float](repeating: 0.04, count: 4_000))
+            state.hasReceivedFirstValidBuffer = true
+        }
+        activeMeter.withLock { $0 }?(true, 0.25, 0.04, 0.04)
+        await Task.yield()
+        XCTAssertEqual(service.state, .recording)
+        XCTAssertEqual(service.snapshotSamples().count, 4_000)
+
+        // Simulate AVAudioEngineConfigurationChange firing during recording.
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: firstEngineObject)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while startCount.withLock({ $0 }) < 2 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(startCount.withLock { $0 }, 2)
+        XCTAssertEqual(stopCount.withLock { $0 }, 1)
+        XCTAssertEqual(service.state, .recording)
+        XCTAssertEqual(service.inputDeviceName, "AirPods Pro (HFP)")
+        XCTAssertEqual(service.snapshotSamples().count, 4_000)
+
+        // Append additional samples on the restarted engine.
+        activeLock.withLock { $0 }?.withLock { state in
+            state.samples.append(contentsOf: [Float](repeating: 0.04, count: 4_000))
+        }
+
+        let finalized = try await service.stopRecordingAsync()
+        XCTAssertEqual(finalized.samples.count, 8_000)
+        XCTAssertEqual(stopCount.withLock { $0 }, 2)
+    }
+
+    func testConfigurationChangeFailsCleanlyWhenDeviceVanishes() async throws {
+        let firstEngineObject = SendableDummyEngineObject()
+        let startCount = OSAllocatedUnfairLock(initialState: 0)
+
+        let service = AudioCaptureService(
+            authorizationStatusProvider: { .authorized },
+            engineStarter: { _, _ in
+                let callNumber = startCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if callNumber == 1 {
+                    return (AudioEngineHandle(observedObject: firstEngineObject, onStop: {}), "AirPods Pro")
+                }
+                throw AudioCaptureError.microphoneUnavailable
+            },
+            configChangeRetryDelay: .zero
+        )
+
+        try await service.startRecordingAsync()
+        await Task.yield()
+        XCTAssertEqual(service.state, .arming)
+
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: firstEngineObject)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while service.state == .arming && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(service.state, .failed(.microphoneUnavailable))
+        XCTAssertEqual(startCount.withLock { $0 }, 2)
+    }
+
+    func testPreferredBuiltInDeviceAndTargetResolutionHelpers() {
+        let airPods = AudioInputDevice(
+            id: 101,
+            uid: "airpods-uid",
+            name: "Hyder’s AirPods",
+            isBuiltIn: false,
+            isDefault: true
+        )
+        let builtInSecondary = AudioInputDevice(
+            id: 102,
+            uid: "builtin-secondary",
+            name: "Studio Display Mic",
+            isBuiltIn: true,
+            isDefault: false
+        )
+        let builtInDefault = AudioInputDevice(
+            id: 103,
+            uid: "builtin-default",
+            name: "MacBook Air Microphone",
+            isBuiltIn: true,
+            isDefault: true
+        )
+
+        XCTAssertNil(AudioCaptureService.preferredBuiltInDevice(from: [airPods]))
+        XCTAssertEqual(
+            AudioCaptureService.preferredBuiltInDevice(from: [airPods, builtInSecondary]),
+            builtInSecondary
+        )
+        XCTAssertEqual(
+            AudioCaptureService.preferredBuiltInDevice(from: [builtInSecondary, builtInDefault]),
+            builtInDefault
+        )
+
+        // Automatic mode selects default device.
+        XCTAssertEqual(
+            AudioCaptureService.resolveTargetInputDevice(from: [builtInSecondary, airPods], selectedUID: nil),
+            airPods
+        )
+        // Explicit UID selects matching device even when not default.
+        XCTAssertEqual(
+            AudioCaptureService.resolveTargetInputDevice(from: [builtInSecondary, airPods], selectedUID: "builtin-secondary"),
+            builtInSecondary
+        )
+        // Disconnected explicit UID falls back to default device.
+        XCTAssertEqual(
+            AudioCaptureService.resolveTargetInputDevice(from: [builtInSecondary, airPods], selectedUID: "missing-uid"),
+            airPods
+        )
+        // Forced built-in preference picks built-in even when default is external.
+        XCTAssertEqual(
+            AudioCaptureService.resolveTargetInputDevice(
+                from: [airPods, builtInSecondary],
+                selectedUID: nil,
+                preferBuiltIn: true
+            ),
+            builtInSecondary
+        )
+    }
+
+    func testShouldTriggerZeroStreamFallbackConditions() {
+        let airPods = AudioInputDevice(
+            id: 101,
+            uid: "airpods-uid",
+            name: "AirPods Pro",
+            isBuiltIn: false,
+            isDefault: true
+        )
+        let builtIn = AudioInputDevice(
+            id: 102,
+            uid: "builtin-uid",
+            name: "MacBook Air Microphone",
+            isBuiltIn: true,
+            isDefault: false
+        )
+
+        // Triggers when Automatic, external active device, pure zeros >= 0.65s, and built-in exists.
+        XCTAssertTrue(
+            AudioCaptureService.shouldTriggerZeroStreamFallback(
+                isAutomaticMode: true,
+                activeDevice: airPods,
+                hasFailedOverToBuiltIn: false,
+                hasReceivedNonZeroAudio: false,
+                zeroStreamSeconds: 0.65,
+                availableDevices: [airPods, builtIn]
+            )
+        )
+
+        // Does not trigger below threshold.
+        XCTAssertFalse(
+            AudioCaptureService.shouldTriggerZeroStreamFallback(
+                isAutomaticMode: true,
+                activeDevice: airPods,
+                hasFailedOverToBuiltIn: false,
+                hasReceivedNonZeroAudio: false,
+                zeroStreamSeconds: 0.64,
+                availableDevices: [airPods, builtIn]
+            )
+        )
+
+        // Does not trigger when user explicitly chose a device.
+        XCTAssertFalse(
+            AudioCaptureService.shouldTriggerZeroStreamFallback(
+                isAutomaticMode: false,
+                activeDevice: airPods,
+                hasFailedOverToBuiltIn: false,
+                hasReceivedNonZeroAudio: false,
+                zeroStreamSeconds: 1.0,
+                availableDevices: [airPods, builtIn]
+            )
+        )
+
+        // Does not trigger if active device is already built-in.
+        XCTAssertFalse(
+            AudioCaptureService.shouldTriggerZeroStreamFallback(
+                isAutomaticMode: true,
+                activeDevice: builtIn,
+                hasFailedOverToBuiltIn: false,
+                hasReceivedNonZeroAudio: false,
+                zeroStreamSeconds: 1.0,
+                availableDevices: [airPods, builtIn]
+            )
+        )
+
+        // Does not trigger if speech/non-zero audio was already received before a pause.
+        XCTAssertFalse(
+            AudioCaptureService.shouldTriggerZeroStreamFallback(
+                isAutomaticMode: true,
+                activeDevice: airPods,
+                hasFailedOverToBuiltIn: false,
+                hasReceivedNonZeroAudio: true,
+                zeroStreamSeconds: 1.0,
+                availableDevices: [airPods, builtIn]
+            )
+        )
+
+        // Does not trigger twice or when no built-in microphone exists.
+        XCTAssertFalse(
+            AudioCaptureService.shouldTriggerZeroStreamFallback(
+                isAutomaticMode: true,
+                activeDevice: airPods,
+                hasFailedOverToBuiltIn: true,
+                hasReceivedNonZeroAudio: false,
+                zeroStreamSeconds: 1.0,
+                availableDevices: [airPods, builtIn]
+            )
+        )
+        XCTAssertFalse(
+            AudioCaptureService.shouldTriggerZeroStreamFallback(
+                isAutomaticMode: true,
+                activeDevice: airPods,
+                hasFailedOverToBuiltIn: false,
+                hasReceivedNonZeroAudio: false,
+                zeroStreamSeconds: 1.0,
+                availableDevices: [airPods]
+            )
+        )
+    }
+
+    func testZeroStreamAutoFallbackSwitchesToBuiltInMidCaptureAndClearsZeroLeadIn() async throws {
+        let airPods = AudioInputDevice(
+            id: 201,
+            uid: "airpods-uid",
+            name: "AirPods Pro",
+            isBuiltIn: false,
+            isDefault: true
+        )
+        let builtIn = AudioInputDevice(
+            id: 202,
+            uid: "builtin-uid",
+            name: "MacBook Air Microphone",
+            isBuiltIn: true,
+            isDefault: false
+        )
+
+        let sourceFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        )
+        let targetFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        )
+
+        let startedDeviceIDs = OSAllocatedUnfairLock(initialState: [AudioDeviceID?]())
+        let stopCount = OSAllocatedUnfairLock(initialState: 0)
+        let activeLock = OSAllocatedUnfairLock<OSAllocatedUnfairLock<CaptureBufferState>?>(initialState: nil)
+        let activeMeter = OSAllocatedUnfairLock<(@Sendable (Bool, TimeInterval, Float, Float) -> Void)?>(initialState: nil)
+
+        let service = AudioCaptureService(
+            authorizationStatusProvider: { .authorized },
+            deviceEngineStarter: { targetDevice, explicitDeviceID, lock, onMeterUpdate in
+                activeLock.withLock { $0 = lock }
+                activeMeter.withLock { $0 = onMeterUpdate }
+                startedDeviceIDs.withLock { $0.append(explicitDeviceID) }
+                let handle = AudioEngineHandle(observedObject: SendableDummyEngineObject()) {
+                    stopCount.withLock { $0 += 1 }
+                }
+                return (handle, targetDevice?.name ?? "Unknown")
+            },
+            inputDevicesProvider: { [airPods, builtIn] }
+        )
+
+        try await service.startRecordingAsync()
+        XCTAssertEqual(service.inputDeviceName, "AirPods Pro")
+        XCTAssertEqual(startedDeviceIDs.withLock { $0 }, [nil])
+
+        let converter = try XCTUnwrap(AVAudioConverter(from: sourceFormat, to: targetFormat))
+        let tapContext = TapResamplingContext(converter: converter, targetFormat: targetFormat)
+        let lock = try XCTUnwrap(activeLock.withLock { $0 })
+        let meter = try XCTUnwrap(activeMeter.withLock { $0 })
+        let zeroTap = AudioCaptureService.makeTapBlock(tapContext: tapContext, lock: lock, onMeterUpdate: meter)
+
+        // Feed 0.70 s of digital zeros (11,200 samples at 16 kHz).
+        let zeroBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: 11_200))
+        zeroBuffer.frameLength = 11_200
+        if let channel = zeroBuffer.floatChannelData?[0] {
+            for i in 0..<11_200 {
+                channel[i] = 0
+            }
+        }
+        zeroTap(zeroBuffer, AVAudioTime(sampleTime: 0, atRate: 16_000))
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while service.inputDeviceName != "MacBook Air Microphone" && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(service.inputDeviceName, "MacBook Air Microphone")
+        XCTAssertEqual(startedDeviceIDs.withLock { $0 }, [nil, builtIn.id])
+        XCTAssertEqual(stopCount.withLock { $0 }, 1)
+        XCTAssertEqual(service.state, .recording)
+        XCTAssertTrue(service.snapshotSamples().isEmpty, "Pure-zero lead-in should be cleared on failover")
+
+        // Feed 0.5 s of real speech audio on the built-in mic tap.
+        let speechConverter = try XCTUnwrap(AVAudioConverter(from: sourceFormat, to: targetFormat))
+        let speechContext = TapResamplingContext(converter: speechConverter, targetFormat: targetFormat)
+        let speechLock = try XCTUnwrap(activeLock.withLock { $0 })
+        let speechMeter = try XCTUnwrap(activeMeter.withLock { $0 })
+        let speechTap = AudioCaptureService.makeTapBlock(
+            tapContext: speechContext,
+            lock: speechLock,
+            onMeterUpdate: speechMeter
+        )
+        let speechBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: 8_000))
+        speechBuffer.frameLength = 8_000
+        if let channel = speechBuffer.floatChannelData?[0] {
+            for i in 0..<8_000 {
+                channel[i] = 0.2 * sin(2 * .pi * 440 * Float(i) / 16_000)
+            }
+        }
+        speechTap(speechBuffer, AVAudioTime(sampleTime: 0, atRate: 16_000))
+
+        let finalized = try await service.stopRecordingAsync()
+        XCTAssertEqual(finalized.samples.count, 8_000)
+        XCTAssertGreaterThan(finalized.rms, 0.05)
+    }
+
+    func testZeroStreamDoesNotFallbackWhenInputDeviceExplicitlySelected() async throws {
+        let blackHole = AudioInputDevice(
+            id: 301,
+            uid: "blackhole-2ch",
+            name: "BlackHole 2ch",
+            isBuiltIn: false,
+            isDefault: false
+        )
+        let builtIn = AudioInputDevice(
+            id: 302,
+            uid: "builtin-uid",
+            name: "MacBook Air Microphone",
+            isBuiltIn: true,
+            isDefault: true
+        )
+
+        let sourceFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        )
+        let targetFormat = try XCTUnwrap(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        )
+
+        let startCount = OSAllocatedUnfairLock(initialState: 0)
+        let activeLock = OSAllocatedUnfairLock<OSAllocatedUnfairLock<CaptureBufferState>?>(initialState: nil)
+        let activeMeter = OSAllocatedUnfairLock<(@Sendable (Bool, TimeInterval, Float, Float) -> Void)?>(initialState: nil)
+
+        let service = AudioCaptureService(
+            authorizationStatusProvider: { .authorized },
+            deviceEngineStarter: { targetDevice, _, lock, onMeterUpdate in
+                startCount.withLock { $0 += 1 }
+                activeLock.withLock { $0 = lock }
+                activeMeter.withLock { $0 = onMeterUpdate }
+                return (AudioEngineHandle(observedObject: SendableDummyEngineObject(), onStop: {}), targetDevice?.name ?? "")
+            },
+            inputDevicesProvider: { [builtIn, blackHole] }
+        )
+
+        service.selectedInputDeviceUID = blackHole.uid
+        try await service.startRecordingAsync()
+        XCTAssertEqual(service.inputDeviceName, "BlackHole 2ch")
+
+        let converter = try XCTUnwrap(AVAudioConverter(from: sourceFormat, to: targetFormat))
+        let tapContext = TapResamplingContext(converter: converter, targetFormat: targetFormat)
+        let lock = try XCTUnwrap(activeLock.withLock { $0 })
+        let meter = try XCTUnwrap(activeMeter.withLock { $0 })
+        let zeroTap = AudioCaptureService.makeTapBlock(tapContext: tapContext, lock: lock, onMeterUpdate: meter)
+
+        let zeroBuffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: 12_800))
+        zeroBuffer.frameLength = 12_800
+        if let channel = zeroBuffer.floatChannelData?[0] {
+            for i in 0..<12_800 {
+                channel[i] = 0
+            }
+        }
+        zeroTap(zeroBuffer, AVAudioTime(sampleTime: 0, atRate: 16_000))
+
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(startCount.withLock { $0 }, 1)
+        XCTAssertEqual(service.inputDeviceName, "BlackHole 2ch")
+
+        service.cancelRecording()
+    }
+
+    func testSoundFeedbackServiceSynthesizesValidWAVChimesAndPlaysSafely() {
+        var playedPayloads: [Data] = []
+        let customPlayerService = SoundFeedbackService { data in
+            playedPayloads.append(data)
+        }
+
+        let chimes = [
+            customPlayerService.listeningStartedWAVData,
+            customPlayerService.finishedWAVData,
+            customPlayerService.copiedWAVData
+        ]
+
+        for wavData in chimes {
+            XCTAssertGreaterThan(wavData.count, 44)
+            XCTAssertEqual(String(decoding: wavData[0..<4], as: UTF8.self), "RIFF")
+            XCTAssertEqual(String(decoding: wavData[8..<12], as: UTF8.self), "WAVE")
+            XCTAssertEqual(String(decoding: wavData[12..<16], as: UTF8.self), "fmt ")
+            XCTAssertEqual(String(decoding: wavData[36..<40], as: UTF8.self), "data")
+
+            let sampleRate = wavData.withUnsafeBytes { bytes in
+                bytes.loadUnaligned(fromByteOffset: 24, as: UInt32.self).littleEndian
+            }
+            let channels = wavData.withUnsafeBytes { bytes in
+                bytes.loadUnaligned(fromByteOffset: 22, as: UInt16.self).littleEndian
+            }
+            let bitsPerSample = wavData.withUnsafeBytes { bytes in
+                bytes.loadUnaligned(fromByteOffset: 34, as: UInt16.self).littleEndian
+            }
+            let dataBytes = wavData.withUnsafeBytes { bytes in
+                bytes.loadUnaligned(fromByteOffset: 40, as: UInt32.self).littleEndian
+            }
+
+            XCTAssertEqual(sampleRate, 44_100)
+            XCTAssertEqual(channels, 1)
+            XCTAssertEqual(bitsPerSample, 16)
+            XCTAssertEqual(Int(dataBytes) + 44, wavData.count)
+
+            let durationSeconds = Double(dataBytes / 2) / Double(sampleRate)
+            XCTAssertGreaterThanOrEqual(durationSeconds, 0.085)
+            XCTAssertLessThanOrEqual(durationSeconds, 0.145)
+
+            // Verify gentle amplitude envelope (non-zero, well below clipping).
+            let sampleCount = Int(dataBytes) / 2
+            var maxAbs: Int32 = 0
+            wavData.withUnsafeBytes { bytes in
+                for index in 0..<sampleCount {
+                    let sample = Int32(abs(Int32(bytes.loadUnaligned(fromByteOffset: 44 + index * 2, as: Int16.self).littleEndian)))
+                    maxAbs = max(maxAbs, sample)
+                }
+            }
+            let peakNormalized = Double(maxAbs) / Double(Int16.max)
+            XCTAssertGreaterThan(peakNormalized, 0.05)
+            XCTAssertLessThanOrEqual(peakNormalized, 0.22)
+            XCTAssertNotNil(NSSound(data: wavData))
+        }
+
+        customPlayerService.playListeningStarted()
+        customPlayerService.playFinished()
+        customPlayerService.playCopied()
+        XCTAssertEqual(playedPayloads.count, 3)
+
+        // Also exercise the real NSSound playback path safely without throwing or blocking.
+        let realService = SoundFeedbackService()
+        realService.playListeningStarted()
+        realService.playFinished()
+        realService.playCopied()
+    }
 }
+
+private final class SendableDummyEngineObject: NSObject, @unchecked Sendable {}

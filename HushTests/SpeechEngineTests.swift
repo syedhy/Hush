@@ -129,9 +129,64 @@ final class SpeechEngineTests: XCTestCase {
         XCTAssertTrue(result.speechDetected)
         XCTAssertEqual(result.audioDuration, 1.0, accuracy: 0.001)
 
+        // Default SpeechEngine protocol extension forwards transcribePartial to transcribe.
+        let partialResult = try await engine.transcribePartial(request)
+        XCTAssertEqual(partialResult.text, "Hello world.")
+        XCTAssertTrue(partialResult.speechDetected)
+
         await engine.unload()
         let unloadedState = await engine.state
         XCTAssertEqual(unloadedState, .unloaded)
+    }
+
+    func testFluidAudioSpeechEngineVADThresholdAndSpeechGateFallback() {
+        XCTAssertEqual(FluidAudioSpeechEngine.vadThreshold, 0.28, accuracy: 1e-6)
+        XCTAssertEqual(FluidAudioSpeechEngine.minimumRMS, 0.0005, accuracy: 1e-6)
+
+        // Chunk at exact 0.28 VAD threshold passes gating.
+        let vadHit = FluidAudioSpeechEngine.evaluateSpeechGate(
+            sampleCount: 16_000,
+            rms: 0.001,
+            vadProbabilities: [(false, 0.10), (false, 0.28), (false, 0.05)]
+        )
+        XCTAssertEqual(vadHit.sampleRange, 96..<12_192)
+        XCTAssertFalse(vadHit.usedFallback)
+
+        // Quiet/Bluetooth speech below 0.28 VAD threshold still decodes via Parakeet when samples >= 6_400 and rms >= 0.0012.
+        let fallbackDecision = FluidAudioSpeechEngine.evaluateSpeechGate(
+            sampleCount: 6_400,
+            rms: 0.0012,
+            vadProbabilities: [(false, 0.18), (false, 0.22)]
+        )
+        XCTAssertEqual(fallbackDecision.sampleRange, 0..<6_400)
+        XCTAssertTrue(fallbackDecision.usedFallback)
+
+        // Too-short or ultra-quiet buffer below both VAD and fallback thresholds is rejected.
+        let tooShortForFallback = FluidAudioSpeechEngine.evaluateSpeechGate(
+            sampleCount: 6_399,
+            rms: 0.005,
+            vadProbabilities: [(false, 0.18)]
+        )
+        XCTAssertNil(tooShortForFallback.sampleRange)
+
+        let tooQuietForFallback = FluidAudioSpeechEngine.evaluateSpeechGate(
+            sampleCount: 16_000,
+            rms: 0.0011,
+            vadProbabilities: [(false, 0.18), (false, 0.20)]
+        )
+        XCTAssertNil(tooQuietForFallback.sampleRange)
+    }
+
+    func testFluidAudioSpeechEngineTranscribePartialUnloadedReturnsEmptyWithoutFailingState() async throws {
+        let engine = FluidAudioSpeechEngine()
+        let request = TranscriptionRequest(samples: [Float](repeating: 0.1, count: 16_000))
+
+        let result = try await engine.transcribePartial(request)
+        XCTAssertFalse(result.speechDetected)
+        XCTAssertEqual(result.text, "")
+
+        let state = await engine.state
+        XCTAssertEqual(state, .unloaded)
     }
 
     // MARK: - FluidAudioSpeechEngine Unloaded-State & Missing-Files Guards
