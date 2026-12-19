@@ -123,7 +123,7 @@ private struct ActiveSettingsRows: View {
 
             DoodleToggleRow(
                 title: "Live typing",
-                subtitle: "Type words at the cursor while you speak. Turn off to paste everything at once when you finish.",
+                subtitle: "Type words as you speak. Off by default because live re-checking and cleanup can jump back and forth and feel distracting.",
                 isOn: $appState.isLiveTypingEnabled,
                 accent: HushTheme.brandAccent
             )

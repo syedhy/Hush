@@ -330,7 +330,7 @@ final class AppState {
         self.isContextualAIEnabled = userDefaults.object(forKey: Self.contextualAIEnabledDefaultsKey) as? Bool ?? true
         self.removeFillerWords = userDefaults.object(forKey: Self.removeFillerWordsDefaultsKey) as? Bool ?? true
         self.voiceCommandsEnabled = userDefaults.object(forKey: Self.voiceCommandsEnabledDefaultsKey) as? Bool ?? true
-        self.isLiveTypingEnabled = userDefaults.object(forKey: Self.liveTypingEnabledDefaultsKey) as? Bool ?? true
+        self.isLiveTypingEnabled = userDefaults.object(forKey: Self.liveTypingEnabledDefaultsKey) as? Bool ?? false
         self.isSoundEffectsEnabled = userDefaults.object(forKey: Self.soundEffectsEnabledDefaultsKey) as? Bool ?? true
 
         let savedInputDeviceUID = userDefaults.string(forKey: Self.selectedInputDeviceUIDDefaultsKey)

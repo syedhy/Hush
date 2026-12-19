@@ -87,6 +87,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 window.orderOut(nil)
             }
             appState.isMainWindowOpen = false
+        if appState.keepRunningInMenuBar {
+            NSApp.setActivationPolicy(.accessory)
+        }
             NSApp.setActivationPolicy(.accessory)
             return .terminateCancel
         }
@@ -135,10 +138,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             existing.makeKeyAndOrderFront(nil)
             appState.isMainWindowOpen = true
+        NSApp.setActivationPolicy(.regular)
             return
         }
         openMainWindowAction?()
         appState.isMainWindowOpen = true
+        NSApp.setActivationPolicy(.regular)
     }
 
     func openSettings() {
@@ -202,6 +207,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         appState.isMainWindowOpen = false
+        if appState.keepRunningInMenuBar {
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 
     @objc private func handleWindowDidBecomeMain(_ notification: Notification) {
@@ -210,5 +218,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         appState.isMainWindowOpen = true
+        NSApp.setActivationPolicy(.regular)
     }
 }

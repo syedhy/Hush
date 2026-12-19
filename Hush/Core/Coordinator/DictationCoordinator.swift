@@ -649,8 +649,9 @@ final class DictationCoordinator: AppResource {
             isStoppingCapture = false
             hotkeyService.isDictationActive = false
             releaseSessionTargetAndMedia()
+            playSoundIfEnabled { $0.playFinished() }
             resetLiveStreamingState()
-            hudController.hideImmediately()
+            hudController.showSuccess("Done!")
             state = .idle
             return
         }
@@ -828,15 +829,17 @@ final class DictationCoordinator: AppResource {
             return
         }
 
-        let deterministicFinishOptions = resolvedTextProcessingOptions(
+        let finishOptions = resolvedTextProcessingOptions(
             isPartial: false,
             useContextualAI: false,
             targetAppName: expectedTarget?.localizedName
         )
 
+        // When words are already in the text box and there is no pending speech tail,
+        // skip both full ASR and slow AI cleanup so finishing is instantaneous and shows "Done!".
         let processed = textProcessingEngine.processWithFallback(
             stopCheck.text,
-            options: deterministicFinishOptions
+            options: finishOptions
         )
 
         hotkeyService.isDictationActive = false
@@ -885,8 +888,9 @@ final class DictationCoordinator: AppResource {
             guard !Task.isCancelled, sessionGeneration == generation else { return }
             if intact == false {
                 releaseSessionTargetAndMedia()
+                playSoundIfEnabled { $0.playFinished() }
                 resetLiveStreamingState()
-                hudController.hideImmediately()
+                hudController.showSuccess("Done!")
                 state = .idle
                 return
             }
@@ -999,8 +1003,9 @@ final class DictationCoordinator: AppResource {
                 guard samplesToTranscribe.count >= AudioCaptureService.minimumSampleCount else {
                     hotkeyService.isDictationActive = false
                     releaseSessionTargetAndMedia()
+                    playSoundIfEnabled { $0.playFinished() }
                     resetLiveStreamingState()
-                    hudController.hideImmediately()
+                    hudController.showSuccess("Done!")
                     state = .idle
                     return
                 }
@@ -1034,8 +1039,9 @@ final class DictationCoordinator: AppResource {
                     }
                 } else if didManuallyEdit && typedSoFar.isEmpty {
                     releaseSessionTargetAndMedia()
+                    playSoundIfEnabled { $0.playFinished() }
                     resetLiveStreamingState()
-                    hudController.hideImmediately()
+                    hudController.showSuccess("Done!")
                     state = .idle
                 } else {
                     if !typedSoFar.isEmpty {
@@ -1152,8 +1158,9 @@ final class DictationCoordinator: AppResource {
                     guard !Task.isCancelled, sessionGeneration == generation else { return }
                     if intact == false {
                         releaseSessionTargetAndMedia()
+                        playSoundIfEnabled { $0.playFinished() }
                         resetLiveStreamingState()
-                        hudController.hideImmediately()
+                        hudController.showSuccess("Done!")
                         state = .idle
                         return
                     }
@@ -1556,6 +1563,14 @@ final class DictationCoordinator: AppResource {
 
         let delta = Self.computeIncrementalDelta(from: committedCursorText, to: partialText)
         guard delta.eraseCount > 0 || !delta.insertText.isEmpty else {
+            lastPartialSampleCount = samples.count
+            lastPartialRawText = rawForProcessing
+            return
+        }
+
+        // Avoid distracting full-paragraph retroactive rewrites during live typing;
+        // defer large edits (> 24 chars back) to finalization.
+        if !committedCursorText.isEmpty && delta.eraseCount > 24 {
             lastPartialSampleCount = samples.count
             lastPartialRawText = rawForProcessing
             return

@@ -2092,7 +2092,7 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.inserter.appliedDeltas.count, deltasBeforeStop)
         XCTAssertTrue(h.inserter.insertedTexts.isEmpty)
         XCTAssertEqual(h.inserter.simulatedCursorText, "Hello")
-        XCTAssertEqual(h.hud.viewModel.phase, .hidden)
+        XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Done!"))
     }
 
     func testManualKeyboardEditWithNewSpeechAppendsOnlyNewAudio() async {
