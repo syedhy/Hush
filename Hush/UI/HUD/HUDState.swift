@@ -36,6 +36,10 @@ final class HUDViewModel {
     var onCancel: (() -> Void)?
     var onCopyRecovery: ((String) -> Void)?
     var onDismiss: (() -> Void)?
+    var onDragBegan: (() -> Void)?
+    var onDragChanged: (() -> Void)?
+    var onDragEnded: (() -> Void)?
+    var onDragCancelled: (() -> Void)?
 
     init(
         phase: HUDPhase = .hidden,
@@ -45,7 +49,11 @@ final class HUDViewModel {
         onStopAndCopy: (() -> Void)? = nil,
         onCancel: (() -> Void)? = nil,
         onCopyRecovery: ((String) -> Void)? = nil,
-        onDismiss: (() -> Void)? = nil
+        onDismiss: (() -> Void)? = nil,
+        onDragBegan: (() -> Void)? = nil,
+        onDragChanged: (() -> Void)? = nil,
+        onDragEnded: (() -> Void)? = nil,
+        onDragCancelled: (() -> Void)? = nil
     ) {
         self.phase = phase
         self.levelHistory = Self.normalizedHistory(levelHistory)
@@ -55,6 +63,10 @@ final class HUDViewModel {
         self.onCancel = onCancel
         self.onCopyRecovery = onCopyRecovery
         self.onDismiss = onDismiss
+        self.onDragBegan = onDragBegan
+        self.onDragChanged = onDragChanged
+        self.onDragEnded = onDragEnded
+        self.onDragCancelled = onDragCancelled
     }
 
     func appendAudioLevel(_ level: Float) {

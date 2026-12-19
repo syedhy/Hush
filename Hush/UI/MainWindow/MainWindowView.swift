@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Refined Sketchbook Paper & Ink Design System
 
@@ -11,6 +12,7 @@ enum DoodleTheme {
         static let paperWarm = Color(red: 0.953, green: 0.937, blue: 0.894)    // #F3EFE4
         static let yellow = Color(red: 0.961, green: 0.769, blue: 0.263)       // #F5C443 (warm butter)
         static let mint = Color(red: 0.349, green: 0.722, blue: 0.537)         // #59B889 (muted sage)
+        static let brandAccent = Color(red: 0.247, green: 0.639, blue: 0.424)  // #3FA36C (unified toggle green)
         static let coral = Color(red: 0.910, green: 0.435, blue: 0.361)        // #E86F5C (warm coral)
         static let blue = Color(red: 0.365, green: 0.612, blue: 0.925)         // #5D9CEC (soft slate-blue)
         static let orange = Color(red: 0.949, green: 0.569, blue: 0.286)       // #F29149
@@ -39,7 +41,7 @@ enum DoodleTheme {
     }
 
     enum Stroke {
-        static let hairline: CGFloat = 1.25
+        static let hairline: CGFloat = 1.0
         static let thin: CGFloat = 1.5
         static let standard: CGFloat = 1.75
         static let bold: CGFloat = 2.0
@@ -51,6 +53,7 @@ enum HushTheme {
     static let tangerine = DoodleTheme.Colors.orange
     static let apricot = DoodleTheme.Colors.yellow
     static let mint = DoodleTheme.Colors.mint
+    static let brandAccent = DoodleTheme.Colors.brandAccent
     static let blue = DoodleTheme.Colors.blue
     static let ink = DoodleTheme.Colors.ink
 
@@ -60,7 +63,8 @@ enum HushTheme {
         endPoint: .bottomTrailing
     )
 
-    static let hairline = DoodleTheme.Colors.ink.opacity(0.14)
+    static let hairline = DoodleTheme.Colors.ink.opacity(0.11)
+    static let rowTint = DoodleTheme.Colors.paperWarm.opacity(0.55)
     static let cornerRadius: CGFloat = DoodleTheme.Radius.panel
 }
 
@@ -132,9 +136,18 @@ struct DoodlePanelBackground: View {
             .fill(background)
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(DoodleTheme.Colors.ink.opacity(0.88), lineWidth: DoodleTheme.Stroke.standard)
+                    .stroke(DoodleTheme.Colors.ink.opacity(0.86), lineWidth: DoodleTheme.Stroke.standard)
             )
             .shadow(color: DoodleTheme.Colors.ink.opacity(0.06), radius: 6, x: 0, y: 2)
+    }
+}
+
+/// Subtle hairline divider for separating rows inside a single bordered `DoodlePanel`.
+struct DoodleRowDivider: View {
+    var body: some View {
+        Rectangle()
+            .fill(HushTheme.hairline)
+            .frame(height: 1)
     }
 }
 
@@ -166,9 +179,9 @@ struct DoodleIconButton: View {
                 .background(accent, in: Circle())
                 .overlay {
                     Circle()
-                        .stroke(DoodleTheme.Colors.ink.opacity(0.88), lineWidth: DoodleTheme.Stroke.standard)
+                        .stroke(DoodleTheme.Colors.ink.opacity(0.75), lineWidth: DoodleTheme.Stroke.thin)
                 }
-                .shadow(color: DoodleTheme.Colors.ink.opacity(0.06), radius: 4, x: 0, y: 2)
+                .shadow(color: DoodleTheme.Colors.ink.opacity(0.05), radius: 3, x: 0, y: 1.5)
         }
         .buttonStyle(DoodlePressStyle())
         .accessibilityLabel(accessibilityLabel)
@@ -223,35 +236,38 @@ struct DoodleActionButton: View {
 struct DoodleCompactButton: View {
     let title: String
     var symbol: String? = nil
-    var accent: Color = DoodleTheme.Colors.paperBright
-    var height: CGFloat = 34
+    var accent: Color = DoodleTheme.Colors.paperWarm
+    var height: CGFloat = 32
+    var showsStrongBorder: Bool = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5.5) {
                 if let symbol {
                     Image(systemName: symbol)
-                        .font(.system(size: 11.5, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                 }
                 Text(title)
-                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
             .foregroundStyle(DoodleTheme.Colors.ink)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 11)
             .frame(height: height)
             .background {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(accent)
-                    .shadow(color: DoodleTheme.Colors.ink.opacity(0.05), radius: 3, x: 0, y: 1.5)
             }
             .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(DoodleTheme.Colors.ink.opacity(0.88), lineWidth: DoodleTheme.Stroke.standard)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(
+                        showsStrongBorder ? DoodleTheme.Colors.ink.opacity(0.82) : DoodleTheme.Colors.ink.opacity(0.18),
+                        lineWidth: showsStrongBorder ? DoodleTheme.Stroke.thin : DoodleTheme.Stroke.hairline
+                    )
             }
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(DoodlePressStyle())
     }
@@ -270,36 +286,28 @@ struct ScribbleUnderline: Shape {
     }
 }
 
-/// Brand mark rendering `Image("HushLogo")` from `Assets.xcassets`,
-/// with a refined fallback microphone/wave glyph if needed.
+/// Brand mark rendering transparent `Image("HushLogo")` from `Assets.xcassets`,
+/// with a refined fallback waveform glyph if needed.
 struct HushBrandMark: View {
     var size: CGFloat = 44
-    var cornerRadius: CGFloat = 11
+    var cornerRadius: CGFloat = 10
+    var useMonochrome: Bool = false
 
     var body: some View {
+        let assetName = useMonochrome ? "HushLogoMono" : "HushLogo"
         Group {
-            if NSImage(named: "HushLogo") != nil {
-                Image("HushLogo")
+            if NSImage(named: assetName) != nil {
+                Image(assetName)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
             } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(DoodleTheme.Colors.paperBright)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                .stroke(DoodleTheme.Colors.ink, lineWidth: DoodleTheme.Stroke.standard)
-                        )
-
-                    Image(systemName: "mic.fill")
-                        .font(.system(size: size * 0.44, weight: .bold))
-                        .foregroundStyle(DoodleTheme.Colors.coral)
-                }
+                Image(systemName: "waveform")
+                    .font(.system(size: size * 0.56, weight: .bold))
+                    .foregroundStyle(useMonochrome ? DoodleTheme.Colors.ink : DoodleTheme.Colors.coral)
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
 
@@ -315,9 +323,8 @@ struct StatusPill: View {
         HStack(spacing: 6) {
             Circle()
                 .fill(color)
-                .frame(width: 8, height: 8)
-                .overlay(Circle().stroke(DoodleTheme.Colors.ink, lineWidth: 1.25))
-                .scaleEffect(isPulsing && pulse ? 1.22 : 0.92)
+                .frame(width: 7.5, height: 7.5)
+                .scaleEffect(isPulsing && pulse ? 1.25 : 0.92)
                 .onAppear {
                     guard isPulsing else { return }
                     withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
@@ -333,10 +340,10 @@ struct StatusPill: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(color.opacity(0.22), in: Capsule())
+        .background(color.opacity(0.20), in: Capsule())
         .overlay(
             Capsule()
-                .stroke(DoodleTheme.Colors.ink.opacity(0.85), lineWidth: DoodleTheme.Stroke.thin)
+                .stroke(DoodleTheme.Colors.ink.opacity(0.16), lineWidth: DoodleTheme.Stroke.hairline)
         )
     }
 }
@@ -358,20 +365,20 @@ struct KeycapView: View {
             .padding(.horizontal, horizontalPadding)
             .frame(minWidth: height, minHeight: height)
             .background(DoodleTheme.Colors.paperWarm, in: shape)
-            .overlay(shape.stroke(DoodleTheme.Colors.ink.opacity(0.85), lineWidth: DoodleTheme.Stroke.thin))
-            .shadow(color: DoodleTheme.Colors.ink.opacity(0.06), radius: 2, x: 0, y: 1.5)
+            .overlay(shape.stroke(DoodleTheme.Colors.ink.opacity(0.26), lineWidth: DoodleTheme.Stroke.hairline))
+            .shadow(color: DoodleTheme.Colors.ink.opacity(0.05), radius: 1.5, x: 0, y: 1)
     }
 }
 
-/// Renders a `HotkeyTrigger` as discrete keycaps.
-struct ShortcutKeycapsView: View {
-    let trigger: HotkeyTrigger
+/// Renders an array of shortcut key parts as discrete keycaps.
+struct ShortcutPartsKeycapsView: View {
+    let parts: [String]
     var fontSize: CGFloat = 12
     var height: CGFloat = 26
 
     var body: some View {
         HStack(spacing: 4) {
-            ForEach(Array(keySymbols.enumerated()), id: \.offset) { _, symbol in
+            ForEach(Array(parts.enumerated()), id: \.offset) { _, symbol in
                 KeycapView(
                     symbol: symbol,
                     fontSize: fontSize,
@@ -382,29 +389,20 @@ struct ShortcutKeycapsView: View {
         }
         .fixedSize()
     }
+}
 
-    private var keySymbols: [String] {
-        switch trigger {
-        case .optionSpace:
-            return ["⌥", "Space"]
-        case .rightCommand:
-            return ["Right ⌘"]
-        case .rightOption:
-            return ["Right ⌥"]
-        case .fn:
-            return ["Fn"]
-        case let .keyCombo(keyCode, modifiers):
-            var parts: [String] = []
-            if modifiers.contains(.control) { parts.append("⌃") }
-            if modifiers.contains(.option) { parts.append("⌥") }
-            if modifiers.contains(.shift) { parts.append("⇧") }
-            if modifiers.contains(.command) { parts.append("⌘") }
-            if modifiers.contains(.fn) { parts.append("Fn") }
-            parts.append("Key \(keyCode)")
-            return parts
-        case let .modifierOnly(keyCode, _):
-            return ["Key \(keyCode)"]
-        }
+/// Renders a `HotkeyTrigger` as discrete keycaps.
+struct ShortcutKeycapsView: View {
+    let trigger: HotkeyTrigger
+    var fontSize: CGFloat = 12
+    var height: CGFloat = 26
+
+    var body: some View {
+        ShortcutPartsKeycapsView(
+            parts: trigger.keySymbols,
+            fontSize: fontSize,
+            height: height
+        )
     }
 }
 
@@ -421,7 +419,7 @@ private struct TopNavTab: Identifiable {
     static let primaryTabs: [TopNavTab] = [
         TopNavTab(section: .overview, title: "Home", icon: "house.fill", accent: DoodleTheme.Colors.yellow),
         TopNavTab(section: .history, title: "Recent", icon: "clock.arrow.circlepath", accent: DoodleTheme.Colors.blue),
-        TopNavTab(section: .diagnostics, title: "Test Mic", icon: "waveform.and.mic", accent: DoodleTheme.Colors.mint),
+        TopNavTab(section: .diagnostics, title: NavigationSection.diagnostics.title, icon: NavigationSection.diagnostics.systemImage, accent: DoodleTheme.Colors.mint),
         TopNavTab(section: .settings, title: "Settings", icon: "gearshape.fill", accent: DoodleTheme.Colors.coral)
     ]
 }
@@ -432,6 +430,7 @@ struct MainWindowView: View {
 
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
+    @State private var copiedFileResultFeedback = false
 
     var body: some View {
         ZStack {
@@ -440,12 +439,30 @@ struct MainWindowView: View {
             VStack(spacing: 0) {
                 topSketchHeader
 
+                if shouldShowFileTranscriptionBanner {
+                    fileTranscriptionBanner
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 10)
+                        .frame(maxWidth: 920)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
                 detailContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+
+            if appState.isAudioDropTargeted {
+                audioDropOverlay
+                    .transition(.opacity)
+            }
         }
+        .animation(.easeOut(duration: 0.16), value: appState.isAudioDropTargeted)
+        .animation(.easeOut(duration: 0.2), value: shouldShowFileTranscriptionBanner)
         .preferredColorScheme(.light)
-        .frame(minWidth: 740, idealWidth: 840, minHeight: 540, idealHeight: 620)
+        .frame(minWidth: 580, idealWidth: 860, minHeight: 520, idealHeight: 680)
+        .onDrop(of: [.fileURL], isTargeted: $appState.isAudioDropTargeted) { providers in
+            handleDroppedProviders(providers)
+        }
         .onAppear {
             appDelegate.registerWindowActions(
                 openMainWindow: {
@@ -460,81 +477,295 @@ struct MainWindowView: View {
         }
     }
 
+    private var shouldShowFileTranscriptionBanner: Bool {
+        appState.isTranscribingFile || appState.fileTranscriptionResult != nil || appState.fileTranscriptionError != nil
+    }
+
+    // MARK: - Header
+
     private var topSketchHeader: some View {
-        HStack(alignment: .center, spacing: 12) {
-            // Left: Brand Logo + Wordmark
-            HStack(spacing: 10) {
-                HushBrandMark(size: 42, cornerRadius: 10)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 7) {
-                        Text("Hush")
-                            .font(.system(size: 23, weight: .black, design: .rounded))
-                            .foregroundStyle(DoodleTheme.Colors.ink)
-                            .lineLimit(1)
-
-                        Text("Private")
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                            .foregroundStyle(DoodleTheme.Colors.ink)
-                            .lineLimit(1)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(DoodleTheme.Colors.surfaceSage, in: Capsule())
-                            .overlay(Capsule().stroke(DoodleTheme.Colors.ink.opacity(0.75), lineWidth: 1.25))
-                    }
-
-                    ScribbleUnderline()
-                        .stroke(DoodleTheme.Colors.coral, style: StrokeStyle(lineWidth: 3.2, lineCap: .round))
-                        .frame(width: 82, height: 6)
-                }
+        ViewThatFits(in: .horizontal) {
+            // Wide single-row header
+            HStack(alignment: .center, spacing: 14) {
+                brandLockup
+                Spacer(minLength: 10)
+                navTabsBar
+                Spacer(minLength: 10)
+                readinessButton
             }
-            .fixedSize(horizontal: true, vertical: false)
 
-            Spacer(minLength: 8)
-
-            // Center: 4 Clean Navbar Tabs (Home, Recent, Test Mic, Settings)
-            HStack(spacing: 4) {
-                ForEach(TopNavTab.primaryTabs) { tab in
-                    TopTabPillButton(
-                        tab: tab,
-                        isSelected: appState.selectedSection == tab.section
-                    ) {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.76)) {
-                            appState.selectedSection = tab.section
-                        }
-                    }
+            // Narrow two-row responsive header
+            VStack(spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    brandLockup
+                    Spacer(minLength: 8)
+                    readinessButton
                 }
-            }
-            .padding(4)
-            .background(DoodleTheme.Colors.paperWarm, in: Capsule())
-            .overlay(Capsule().stroke(DoodleTheme.Colors.ink.opacity(0.88), lineWidth: DoodleTheme.Stroke.standard))
-            .shadow(color: DoodleTheme.Colors.ink.opacity(0.06), radius: 4, x: 0, y: 2)
-            .fixedSize(horizontal: true, vertical: false)
 
-            Spacer(minLength: 8)
-
-            // Right: Live Readiness Pill
-            let readiness = currentReadiness
-            Button {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    appState.selectedSection = readiness.destination
-                }
-            } label: {
-                StatusPill(
-                    label: readiness.label,
-                    color: readiness.color,
-                    isPulsing: readiness.isPulsing
-                )
-                .contentShape(Capsule())
+                navTabsBar
             }
-            .buttonStyle(DoodlePressStyle())
-            .fixedSize(horizontal: true, vertical: false)
-            .help(readiness.helpText)
         }
         .padding(.horizontal, 24)
         .padding(.top, 16)
         .padding(.bottom, 12)
+        .frame(maxWidth: 920)
     }
+
+    private var brandLockup: some View {
+        Text("Hush")
+            .font(.system(size: 27, weight: .black, design: .rounded))
+            .foregroundStyle(DoodleTheme.Colors.ink)
+            .lineLimit(1)
+            .padding(.bottom, 4)
+            .overlay(alignment: .bottom) {
+                ScribbleUnderline()
+                    .stroke(DoodleTheme.Colors.coral, style: StrokeStyle(lineWidth: 3.2, lineCap: .round))
+                    .frame(height: 6)
+                    .padding(.horizontal, 1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var navTabsBar: some View {
+        HStack(spacing: 4) {
+            ForEach(TopNavTab.primaryTabs) { tab in
+                TopTabPillButton(
+                    tab: tab,
+                    isSelected: appState.selectedSection == tab.section
+                ) {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.76)) {
+                        appState.selectedSection = tab.section
+                    }
+                }
+            }
+        }
+        .padding(4)
+        .background(DoodleTheme.Colors.paperWarm, in: Capsule())
+        .overlay(Capsule().stroke(DoodleTheme.Colors.ink.opacity(0.86), lineWidth: DoodleTheme.Stroke.standard))
+        .shadow(color: DoodleTheme.Colors.ink.opacity(0.06), radius: 4, x: 0, y: 2)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var readinessButton: some View {
+        let readiness = currentReadiness
+        return Button {
+            withAnimation(.easeOut(duration: 0.16)) {
+                appState.selectedSection = readiness.destination
+            }
+        } label: {
+            StatusPill(
+                label: readiness.label,
+                color: readiness.color,
+                isPulsing: readiness.isPulsing
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(DoodlePressStyle())
+        .fixedSize(horizontal: true, vertical: false)
+        .help(readiness.helpText)
+    }
+
+    // MARK: - Global Audio File Transcription Banner & Drop Overlay
+
+    private var fileTranscriptionBanner: some View {
+        DoodlePanel(
+            background: appState.fileTranscriptionError != nil
+                ? DoodleTheme.Colors.surfaceCoral
+                : (appState.fileTranscriptionResult != nil ? DoodleTheme.Colors.surfaceSage : DoodleTheme.Colors.paperBright),
+            cornerRadius: DoodleTheme.Radius.card,
+            padding: 14
+        ) {
+            if appState.isTranscribingFile {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+
+                        Text("Transcribing audio file on your Mac…")
+                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 8)
+
+                        Text("\(Int((appState.fileTranscriptionProgress * 100).rounded()))%")
+                            .font(.system(size: 12.5, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.75))
+
+                        DoodleCompactButton(
+                            title: "Cancel",
+                            symbol: "xmark",
+                            accent: DoodleTheme.Colors.paperBright,
+                            height: 28
+                        ) {
+                            appState.cancelFileTranscription()
+                        }
+                    }
+
+                    ProgressView(value: appState.fileTranscriptionProgress, total: 1.0)
+                        .progressViewStyle(.linear)
+                        .tint(HushTheme.brandAccent)
+                }
+            } else if let result = appState.fileTranscriptionResult {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: result.speechDetected ? "checkmark.circle.fill" : "waveform")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(result.speechDetected ? HushTheme.brandAccent : DoodleTheme.Colors.orange)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(result.fileName)
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.ink)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            Text(formattedFileSummary(result))
+                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.66))
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if !result.text.isEmpty {
+                            DoodleCompactButton(
+                                title: copiedFileResultFeedback ? "Copied!" : "Copy",
+                                symbol: copiedFileResultFeedback ? "checkmark" : "doc.on.doc",
+                                accent: copiedFileResultFeedback ? DoodleTheme.Colors.mint.opacity(0.45) : DoodleTheme.Colors.paperBright,
+                                height: 28
+                            ) {
+                                if appState.copyTextToClipboard(result.text) {
+                                    copiedFileResultFeedback = true
+                                    Task { @MainActor in
+                                        try? await Task.sleep(for: .seconds(1.5))
+                                        copiedFileResultFeedback = false
+                                    }
+                                }
+                            }
+                        }
+
+                        DoodleCompactButton(
+                            title: "Dismiss",
+                            accent: DoodleTheme.Colors.paperBright,
+                            height: 28
+                        ) {
+                            copiedFileResultFeedback = false
+                            appState.clearFileTranscriptionResult()
+                        }
+                    }
+
+                    if result.text.isEmpty {
+                        Text("No speech was detected in this file.")
+                            .font(.system(size: 13, weight: .medium, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.72))
+                    } else {
+                        ScrollView(.vertical) {
+                            Text(result.text)
+                                .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.ink)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxHeight: 130)
+                        .padding(10)
+                        .background(DoodleTheme.Colors.paperBright.opacity(0.85), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            } else if let error = appState.fileTranscriptionError {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(DoodleTheme.Colors.coral)
+
+                    Text(error)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 8)
+
+                    DoodleCompactButton(
+                        title: "Dismiss",
+                        accent: DoodleTheme.Colors.paperBright,
+                        height: 28
+                    ) {
+                        appState.clearFileTranscriptionResult()
+                    }
+                }
+            }
+        }
+    }
+
+    private var audioDropOverlay: some View {
+        ZStack {
+            DoodleTheme.Colors.paper.opacity(0.84)
+                .ignoresSafeArea()
+
+            VStack(spacing: 14) {
+                Image(systemName: "waveform.badge.plus")
+                    .font(.system(size: 40, weight: .bold))
+                    .foregroundStyle(HushTheme.brandAccent)
+
+                Text("Drop audio file to transcribe")
+                    .font(.system(size: 22, weight: .black, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink)
+
+                Text("M4A, WAV, MP3, AIFF, CAF, FLAC, AAC, or OGG — stays privately on your Mac")
+                    .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.72))
+                    .multilineTextAlignment(.center)
+            }
+            .padding(36)
+            .background(DoodleTheme.Colors.paperBright.opacity(0.95), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(HushTheme.brandAccent, style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
+            )
+            .shadow(color: DoodleTheme.Colors.ink.opacity(0.08), radius: 14, x: 0, y: 6)
+            .padding(32)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        let coordinatorState = appState
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL?
+            if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else if let directURL = item as? URL {
+                url = directURL
+            } else if let nsURL = item as? NSURL {
+                url = nsURL as URL
+            } else {
+                url = nil
+            }
+            guard let url else { return }
+            Task { @MainActor in
+                coordinatorState.transcribeAudioFile(at: url)
+            }
+        }
+        return true
+    }
+
+    private func formattedFileSummary(_ result: AudioFileTranscriptionResult) -> String {
+        let audioSeconds = max(0, Int(result.audioDuration.rounded()))
+        let durationText: String
+        if audioSeconds >= 60 {
+            let minutes = audioSeconds / 60
+            let secs = audioSeconds % 60
+            durationText = secs == 0 ? "\(minutes) min audio" : "\(minutes)m \(secs)s audio"
+        } else {
+            durationText = "\(audioSeconds)s audio"
+        }
+        return result.speechDetected ? "\(durationText) · Saved to Recent" : durationText
+    }
+
+    // MARK: - Detail Routing
 
     @ViewBuilder
     private var detailContent: some View {
@@ -557,11 +788,13 @@ struct MainWindowView: View {
         destination: NavigationSection,
         helpText: String
     ) {
+        let shortcut = appState.primaryHotkeyBinding.displayString
+
         switch appState.dictationCoordinator.state {
         case .arming:
             return ("Starting Mic…", DoodleTheme.Colors.yellow, true, .overview, "Starting microphone")
         case .listening:
-            return ("Listening…", DoodleTheme.Colors.coral, true, .overview, "Press ⌥Space to finish, or Esc to cancel & copy")
+            return ("Listening…", DoodleTheme.Colors.coral, true, .overview, "Press \(shortcut) to finish, or Esc to cancel & copy")
         case .processing, .inserting:
             return ("Finishing…", DoodleTheme.Colors.orange, true, .overview, "Processing your speech on this Mac")
         case .idle, .notice:
@@ -583,9 +816,9 @@ struct MainWindowView: View {
         case .checking, .downloading, .verifying:
             return ("Preparing Model…", DoodleTheme.Colors.yellow, true, .diagnostics, "Checking or downloading the voice model")
         case .failed:
-            return ("Model Issue", DoodleTheme.Colors.coral, false, .diagnostics, "Check your voice model in Test Mic")
+            return ("Model Issue", DoodleTheme.Colors.coral, false, .diagnostics, "Check your voice model in Audio & Models")
         case .idle:
-            return ("Download Model", DoodleTheme.Colors.yellow, false, .diagnostics, "Open Test Mic to download the voice model")
+            return ("Download Model", DoodleTheme.Colors.yellow, false, .diagnostics, "Open Audio & Models to download a voice model")
         case .ready:
             break
         }
@@ -596,11 +829,11 @@ struct MainWindowView: View {
         case .transcribing:
             return ("Finishing…", DoodleTheme.Colors.coral, true, .overview, "Turning speech into text on your Mac")
         case .ready:
-            return ("Ready · ⌥Space", DoodleTheme.Colors.mint, false, .overview, "Press ⌥Space anywhere to dictate")
+            return ("Ready · \(shortcut)", DoodleTheme.Colors.mint, false, .overview, "Press \(shortcut) anywhere to dictate")
         case .unloaded:
-            return ("Standby · ⌥Space", DoodleTheme.Colors.yellow, false, .diagnostics, "Voice model is ready on disk")
+            return ("Standby · \(shortcut)", DoodleTheme.Colors.yellow, false, .diagnostics, "Voice model is ready on disk")
         case .failed:
-            return ("Model Issue", DoodleTheme.Colors.coral, false, .diagnostics, "Check your voice model in Test Mic")
+            return ("Model Issue", DoodleTheme.Colors.coral, false, .diagnostics, "Check your voice model in Audio & Models")
         }
     }
 }

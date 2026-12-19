@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Plain-English microphone tester and on-device voice model management view.
+/// Plain-English microphone tester, audio routing preferences, and local voice model manager.
 struct DiagnosticsView: View {
     @Bindable var appState: AppState
 
@@ -18,35 +18,36 @@ struct DiagnosticsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 micTesterCard
-                voiceModelCard
+                voiceModelsCard
             }
             .padding(.horizontal, 24)
-            .padding(.top, 6)
+            .padding(.top, 8)
             .padding(.bottom, 26)
-            .frame(maxWidth: 860, alignment: .leading)
+            .frame(maxWidth: 920, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .scrollIndicators(.hidden)
-        .navigationTitle("Test Mic")
+        .navigationTitle("Audio & Models")
         .task {
             permissions.refreshAllStatuses()
             capture.refreshInputDevices()
+            modelManager.refreshInstalledModels()
             _ = modelManager.checkLocalAvailability()
             await appState.loadSpeechModelsIfReady()
         }
     }
 
-    // MARK: - Plain-English Mic Tester Card
+    // MARK: - Microphone & Test Card
 
     private var micTesterCard: some View {
         DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 20) {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
                     Image(systemName: "waveform.and.mic")
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(DoodleTheme.Colors.coral)
 
-                    Text("Test Your Microphone")
+                    Text("Microphone & Test")
                         .font(.system(size: 17, weight: .bold, design: .rounded))
                         .foregroundStyle(DoodleTheme.Colors.ink)
                         .lineLimit(1)
@@ -61,11 +62,13 @@ struct DiagnosticsView: View {
                     )
                 }
 
-                // Microphone selector bound to appState.selectedInputDeviceUID
+                // Sole microphone selector in the entire app
                 MicrophoneSelectorRow(appState: appState)
 
-                // Single clean Voice Level meter bar
-                VStack(alignment: .leading, spacing: 10) {
+                DoodleRowDivider()
+
+                // Live Voice Level meter bar
+                VStack(alignment: .leading, spacing: 9) {
                     HStack {
                         Text("Voice Level")
                             .font(.system(size: 13, weight: .bold, design: .rounded))
@@ -76,7 +79,7 @@ struct DiagnosticsView: View {
 
                         Text(voiceLevelHint)
                             .font(.system(size: 12, weight: .medium, design: .rounded))
-                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.65))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.62))
                             .lineLimit(1)
 
                         if isRecordingActive {
@@ -93,26 +96,17 @@ struct DiagnosticsView: View {
 
                         ZStack(alignment: .leading) {
                             Capsule()
-                                .fill(DoodleTheme.Colors.paperBright)
+                                .fill(DoodleTheme.Colors.ink.opacity(0.08))
 
                             Capsule()
                                 .fill(voiceLevelBarColor)
                                 .frame(width: width)
                         }
-                        .overlay(
-                            Capsule()
-                                .stroke(DoodleTheme.Colors.ink.opacity(0.85), lineWidth: DoodleTheme.Stroke.thin)
-                        )
                     }
-                    .frame(height: 16)
+                    .frame(height: 12)
                     .animation(.easeOut(duration: 0.08), value: normalizedVoiceLevel)
                 }
-                .padding(14)
-                .background(DoodleTheme.Colors.paperWarm, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(DoodleTheme.Colors.ink.opacity(0.78), lineWidth: DoodleTheme.Stroke.thin)
-                )
+                .padding(.vertical, 4)
 
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
@@ -139,16 +133,21 @@ struct DiagnosticsView: View {
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DoodleTheme.Colors.surfaceCoral, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(DoodleTheme.Colors.ink.opacity(0.82), lineWidth: DoodleTheme.Stroke.thin)
-                    )
+                    .background(DoodleTheme.Colors.surfaceCoral, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 }
 
                 if let summary = lastTestSummary {
                     testResultSection(summary: summary, result: lastTranscription)
                 }
+
+                DoodleRowDivider()
+
+                DoodleToggleRow(
+                    title: "Auto-Pause Media",
+                    subtitle: "Pauses music or videos while you dictate and resumes when you finish. Tip: you can keep listening on AirPods while choosing your Mac's built-in mic above.",
+                    isOn: $appState.autoPauseMedia,
+                    accent: HushTheme.brandAccent
+                )
             }
         }
     }
@@ -158,7 +157,7 @@ struct DiagnosticsView: View {
             title: isRecordingActive ? "Stop & Transcribe" : "Test Mic & Transcribe",
             symbol: isRecordingActive ? "stop.circle.fill" : "mic.fill",
             accent: isRecordingActive ? DoodleTheme.Colors.coral : DoodleTheme.Colors.yellow,
-            height: 50,
+            height: 48,
             fillsWidth: false
         ) {
             if isRecordingActive {
@@ -178,8 +177,8 @@ struct DiagnosticsView: View {
             DoodleCompactButton(
                 title: "Cancel",
                 symbol: "xmark",
-                accent: DoodleTheme.Colors.paperBright,
-                height: 40
+                accent: DoodleTheme.Colors.paperWarm,
+                height: 36
             ) {
                 capture.cancelRecording()
                 lastErrorMessage = nil
@@ -212,7 +211,7 @@ struct DiagnosticsView: View {
             HStack(spacing: 8) {
                 Image(systemName: hasClearSpeech ? "checkmark.circle.fill" : "waveform")
                     .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(hasClearSpeech ? DoodleTheme.Colors.mint : DoodleTheme.Colors.orange)
+                    .foregroundStyle(hasClearSpeech ? HushTheme.brandAccent : DoodleTheme.Colors.orange)
 
                 Text(summary.headline(hasSpeech: hasClearSpeech))
                     .font(.system(size: 13.5, weight: .bold, design: .rounded))
@@ -225,8 +224,8 @@ struct DiagnosticsView: View {
                     DoodleCompactButton(
                         title: copiedTranscriptFeedback ? "Copied!" : "Copy",
                         symbol: copiedTranscriptFeedback ? "checkmark" : "doc.on.doc",
-                        accent: copiedTranscriptFeedback ? DoodleTheme.Colors.mint : DoodleTheme.Colors.surfaceBlue,
-                        height: 30
+                        accent: copiedTranscriptFeedback ? DoodleTheme.Colors.mint.opacity(0.45) : DoodleTheme.Colors.paperBright,
+                        height: 28
                     ) {
                         if appState.copyTextToClipboard(result.text) {
                             copiedTranscriptFeedback = true
@@ -245,36 +244,28 @@ struct DiagnosticsView: View {
                     .foregroundStyle(result.text.isEmpty ? DoodleTheme.Colors.ink.opacity(0.66) : DoodleTheme.Colors.ink)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(13)
-                    .background(DoodleTheme.Colors.paperWarm, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(DoodleTheme.Colors.ink.opacity(0.75), lineWidth: DoodleTheme.Stroke.thin)
-                    )
+                    .padding(12)
+                    .background(DoodleTheme.Colors.paperBright.opacity(0.85), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
         .padding(14)
         .background(
             hasClearSpeech ? DoodleTheme.Colors.surfaceSage : DoodleTheme.Colors.surfaceButter,
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(DoodleTheme.Colors.ink.opacity(0.80), lineWidth: DoodleTheme.Stroke.thin)
+            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
         )
     }
 
-    // MARK: - Simple Voice Model Card (Zero Jargon)
+    // MARK: - Voice Models Card (Multi-Model Catalog)
 
-    private var voiceModelCard: some View {
+    private var voiceModelsCard: some View {
         DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 20) {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
                     Image(systemName: "waveform.circle.fill")
                         .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(DoodleTheme.Colors.mint)
+                        .foregroundStyle(HushTheme.brandAccent)
 
-                    Text("Voice Model")
+                    Text("Voice Models")
                         .font(.system(size: 17, weight: .bold, design: .rounded))
                         .foregroundStyle(DoodleTheme.Colors.ink)
                         .lineLimit(1)
@@ -288,152 +279,249 @@ struct DiagnosticsView: View {
                     )
                 }
 
-                Text("Hush turns your speech into text privately right on your Mac — no internet connection required.")
+                Text("Hush turns your speech into text privately on your Mac — no internet connection needed once a model is downloaded.")
                     .font(.system(size: 13, weight: .medium, design: .rounded))
-                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.72))
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.68))
                     .fixedSize(horizontal: false, vertical: true)
 
-                if case let .downloading(progress, _) = modelManager.state {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Downloading voice model…")
-                                .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                                .foregroundStyle(DoodleTheme.Colors.ink)
-                            Spacer()
-                            Text("\(Int((progress * 100).rounded()))%")
-                                .font(.system(size: 12.5, weight: .bold, design: .rounded).monospacedDigit())
-                                .foregroundStyle(DoodleTheme.Colors.coral)
-                        }
-                        ProgressView(value: progress, total: 1.0)
-                            .progressViewStyle(.linear)
-                            .tint(DoodleTheme.Colors.coral)
-                    }
-                    .padding(12)
-                    .background(DoodleTheme.Colors.paperWarm, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(DoodleTheme.Colors.ink.opacity(0.78), lineWidth: DoodleTheme.Stroke.thin)
-                    )
-                } else if case .verifying = modelManager.state {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Checking voice model files…")
-                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                if let error = appState.modelActionError {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(DoodleTheme.Colors.coral)
+                        Text(error)
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(DoodleTheme.Colors.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 6)
+                        DoodleCompactButton(
+                            title: "Dismiss",
+                            accent: DoodleTheme.Colors.paperBright,
+                            height: 26
+                        ) {
+                            appState.modelActionError = nil
+                        }
                     }
-                    .padding(12)
+                    .padding(11)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DoodleTheme.Colors.paperWarm, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(DoodleTheme.Colors.ink.opacity(0.78), lineWidth: DoodleTheme.Stroke.thin)
-                    )
+                    .background(DoodleTheme.Colors.surfaceCoral, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 }
 
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        voiceModelActionButtons
-                        Spacer()
-                        voiceModelRemoveButton
+                VStack(spacing: 0) {
+                    ForEach(Array(appState.availableModels.enumerated()), id: \.element.id) { index, model in
+                        if index > 0 {
+                            DoodleRowDivider()
+                        }
+                        modelRow(model)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func modelRow(_ model: ASRModelChoice) -> some View {
+        let isActive = appState.selectedModelID == model.id
+        let isInstalled = appState.installedModelIDs.contains(model.id)
+        let isRecommended = appState.isRecommendedModel(model)
+        let isDownloadingThis = appState.downloadingModelID == model.id
+        let isAnotherDownloading = appState.downloadingModelID != nil && !isDownloadingThis
+        let downloadProgress = appState.modelDownloadProgress[model.id] ?? 0
+        let isSupported = model.isSupportedOnCurrentMac
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(model.displayName)
+                            .font(.system(size: 14, weight: .bold, design: .rounded))
+                            .foregroundStyle(isSupported ? DoodleTheme.Colors.ink : DoodleTheme.Colors.ink.opacity(0.5))
+                            .lineLimit(1)
+
+                        if isActive {
+                            modelBadge("Active", tint: DoodleTheme.Colors.mint.opacity(0.28))
+                        }
+
+                        if isRecommended {
+                            modelBadge("Recommended", tint: DoodleTheme.Colors.yellow.opacity(0.32))
+                        }
+
+                        if isInstalled && !isActive {
+                            modelBadge("Installed", tint: DoodleTheme.Colors.blue.opacity(0.22))
+                        }
                     }
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 10) {
-                            voiceModelActionButtons
-                        }
-                        voiceModelRemoveButton
+                    Text("\(model.formattedSize) · \(model.languagesSummary)")
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.58))
+
+                    Text(model.shortDescription)
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink.opacity(isSupported ? 0.68 : 0.45))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 10)
+
+                modelRowTrailingAction(
+                    model: model,
+                    isActive: isActive,
+                    isInstalled: isInstalled,
+                    isDownloadingThis: isDownloadingThis,
+                    isAnotherDownloading: isAnotherDownloading,
+                    isSupported: isSupported
+                )
+            }
+
+            if isDownloadingThis {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("Downloading \(model.displayName)…")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.75))
+                        Spacer()
+                        Text("\(Int((downloadProgress * 100).rounded()))%")
+                            .font(.system(size: 11.5, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(DoodleTheme.Colors.ink)
                     }
+                    ProgressView(value: downloadProgress, total: 1.0)
+                        .progressViewStyle(.linear)
+                        .tint(HushTheme.brandAccent)
                 }
             }
         }
+        .padding(.vertical, 12)
     }
 
     @ViewBuilder
-    private var voiceModelActionButtons: some View {
-        if isDownloadingModels {
+    private func modelRowTrailingAction(
+        model: ASRModelChoice,
+        isActive: Bool,
+        isInstalled: Bool,
+        isDownloadingThis: Bool,
+        isAnotherDownloading: Bool,
+        isSupported: Bool
+    ) -> some View {
+        if !isSupported {
+            Text("Requires macOS \(model.minimumMacOSMajorVersion)+")
+                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.45))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(DoodleTheme.Colors.ink.opacity(0.06), in: Capsule())
+        } else if isDownloadingThis {
             DoodleCompactButton(
-                title: "Cancel Download",
+                title: "Cancel",
                 symbol: "xmark",
                 accent: DoodleTheme.Colors.surfaceCoral,
-                height: 34
+                height: 30
             ) {
                 modelManager.cancelDownload()
             }
-        } else if !isModelsReadyOnDisk {
+        } else if isInstalled {
+            if isActive {
+                if isEngineReady {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(HushTheme.brandAccent)
+                        Text("In Use")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.72))
+                    }
+                    .padding(.horizontal, 8)
+                } else {
+                    Button {
+                        Task {
+                            await appState.selectAndLoadModel(model.id)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if appState.isSwitchingModel {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            }
+                            Text(appState.isSwitchingModel ? "Loading…" : "Load")
+                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                        }
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(DoodleTheme.Colors.surfaceSage, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(DoodleTheme.Colors.ink.opacity(0.18), lineWidth: DoodleTheme.Stroke.hairline)
+                        )
+                    }
+                    .buttonStyle(DoodlePressStyle())
+                    .disabled(appState.isSwitchingModel || appState.dictationCoordinator.isBusy)
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Button {
+                        Task {
+                            await appState.selectAndLoadModel(model.id)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if appState.isSwitchingModel {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            }
+                            Text("Use")
+                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                        }
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(DoodleTheme.Colors.yellow, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(DoodleTheme.Colors.ink.opacity(0.22), lineWidth: DoodleTheme.Stroke.hairline)
+                        )
+                    }
+                    .buttonStyle(DoodlePressStyle())
+                    .disabled(appState.isSwitchingModel || appState.dictationCoordinator.isBusy)
+
+                    Button {
+                        appState.deleteModel(model.id)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.65))
+                            .frame(width: 30, height: 30)
+                            .background(DoodleTheme.Colors.paperWarm, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .buttonStyle(DoodlePressStyle())
+                    .disabled(appState.isSwitchingModel)
+                    .help("Remove \(model.displayName) from this Mac")
+                    .accessibilityLabel("Remove \(model.displayName)")
+                }
+            }
+        } else {
             DoodleCompactButton(
                 title: "Download",
-                symbol: "arrow.down.circle.fill",
-                accent: DoodleTheme.Colors.yellow,
-                height: 34
+                symbol: "arrow.down.circle",
+                accent: isActive ? DoodleTheme.Colors.yellow : DoodleTheme.Colors.paperWarm,
+                height: 30
             ) {
-                lastErrorMessage = nil
                 Task {
-                    do {
-                        try await modelManager.ensureModelsAvailable()
-                        await appState.loadSpeechModelsIfReady()
-                    } catch is CancellationError {
-                        // Cancelled intentionally.
-                    } catch {
-                        lastErrorMessage = "Could not download the voice model. Please check your connection and try again."
-                    }
+                    await appState.installModel(model.id)
                 }
             }
+            .disabled(isAnotherDownloading)
+            .opacity(isAnotherDownloading ? 0.5 : 1.0)
         }
-
-        DoodleCompactButton(
-            title: "Verify",
-            symbol: "checkmark.shield",
-            accent: DoodleTheme.Colors.paperBright,
-            height: 34
-        ) {
-            lastErrorMessage = nil
-            _ = modelManager.checkLocalAvailability()
-        }
-        .disabled(isDownloadingModels)
-        .opacity(isDownloadingModels ? 0.50 : 1.0)
-
-        DoodleCompactButton(
-            title: isEngineReady ? "Reload" : "Load",
-            symbol: "arrow.clockwise",
-            accent: DoodleTheme.Colors.surfaceSage,
-            height: 34
-        ) {
-            lastErrorMessage = nil
-            Task {
-                do {
-                    if isEngineReady {
-                        await appState.unloadSpeechModels()
-                    }
-                    try await appState.loadSpeechModels()
-                } catch {
-                    lastErrorMessage = "Could not load the voice model. Try verifying or downloading it again."
-                }
-            }
-        }
-        .disabled(!isModelsReadyOnDisk || isEngineLoadingOrTranscribing)
-        .opacity((!isModelsReadyOnDisk || isEngineLoadingOrTranscribing) ? 0.50 : 1.0)
     }
 
-    private var voiceModelRemoveButton: some View {
-        DoodleCompactButton(
-            title: "Remove",
-            symbol: "trash",
-            accent: DoodleTheme.Colors.surfaceCoral,
-            height: 34
-        ) {
-            lastErrorMessage = nil
-            Task {
-                await appState.unloadSpeechModels()
-                do {
-                    try modelManager.deleteModels()
-                } catch {
-                    lastErrorMessage = "Could not remove the voice model files."
-                }
-            }
-        }
-        .disabled(!isModelsReadyOnDisk && !isDownloadingModels)
-        .opacity((!isModelsReadyOnDisk && !isDownloadingModels) ? 0.45 : 1.0)
+    private func modelBadge(_ title: String, tint: Color) -> some View {
+        Text(title)
+            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.84))
+            .lineLimit(1)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tint, in: Capsule())
     }
 
     // MARK: - Actions
@@ -540,7 +628,7 @@ struct DiagnosticsView: View {
         if normalizedVoiceLevel > 0.72 {
             return DoodleTheme.Colors.coral
         } else if normalizedVoiceLevel > 0.12 {
-            return DoodleTheme.Colors.mint
+            return HushTheme.brandAccent
         }
         return DoodleTheme.Colors.yellow
     }
@@ -555,18 +643,10 @@ struct DiagnosticsView: View {
         return "Listening — speak normally"
     }
 
-    private var isDownloadingModels: Bool {
-        if case .downloading = modelManager.state { return true }
-        if case .verifying = modelManager.state { return true }
-        return false
-    }
-
-    private var isModelsReadyOnDisk: Bool {
-        if case .ready = modelManager.state { return true }
-        return false
-    }
-
     private var isModelBusy: Bool {
+        if appState.downloadingModelID != nil || appState.isSwitchingModel {
+            return true
+        }
         switch modelManager.state {
         case .checking, .downloading, .verifying:
             return true
@@ -578,9 +658,15 @@ struct DiagnosticsView: View {
     }
 
     private var voiceModelStatusLabel: String {
+        if appState.isSwitchingModel {
+            return "Switching…"
+        }
+        if appState.downloadingModelID != nil {
+            return "Downloading…"
+        }
         switch modelManager.state {
         case .idle:
-            return "Not Downloaded"
+            return appState.installedModelIDs.isEmpty ? "None Downloaded" : "Choose a Model"
         case .checking:
             return "Checking…"
         case let .downloading(progress, _):
@@ -606,6 +692,9 @@ struct DiagnosticsView: View {
     }
 
     private var voiceModelStatusColor: Color {
+        if appState.isSwitchingModel || appState.downloadingModelID != nil {
+            return DoodleTheme.Colors.yellow
+        }
         switch modelManager.state {
         case .idle:
             return DoodleTheme.Colors.orange
@@ -630,15 +719,6 @@ struct DiagnosticsView: View {
     private var isEngineReady: Bool {
         if case .ready = appState.speechEngineState { return true }
         return false
-    }
-
-    private var isEngineLoadingOrTranscribing: Bool {
-        switch appState.speechEngineState {
-        case .loading, .transcribing:
-            return true
-        case .unloaded, .ready, .failed:
-            return false
-        }
     }
 
     private var captureStateLabel: String {
@@ -679,7 +759,7 @@ struct DiagnosticsView: View {
     }
 }
 
-// MARK: - Shared Microphone Selector Row
+// MARK: - Microphone Selector Row (Used Exclusively in Audio & Models)
 
 struct MicrophoneSelectorRow: View {
     @Bindable var appState: AppState
@@ -693,12 +773,8 @@ struct MicrophoneSelectorRow: View {
             Image(systemName: "mic.fill")
                 .font(.system(size: 13.5, weight: .bold))
                 .foregroundStyle(DoodleTheme.Colors.coral)
-                .frame(width: 32, height: 32)
-                .background(DoodleTheme.Colors.paperBright, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(DoodleTheme.Colors.ink.opacity(0.80), lineWidth: DoodleTheme.Stroke.thin)
-                )
+                .frame(width: 34, height: 34)
+                .background(DoodleTheme.Colors.surfaceCoral, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Microphone")
@@ -707,8 +783,8 @@ struct MicrophoneSelectorRow: View {
                     .lineLimit(1)
 
                 Text(selectedSubtitle)
-                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.65))
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
@@ -726,24 +802,18 @@ struct MicrophoneSelectorRow: View {
             }
             .labelsHidden()
             .pickerStyle(.menu)
-            .frame(maxWidth: 230)
+            .frame(maxWidth: 240)
 
             DoodleCompactButton(
                 title: "Refresh",
                 symbol: "arrow.clockwise",
-                accent: DoodleTheme.Colors.paperBright,
+                accent: DoodleTheme.Colors.paperWarm,
                 height: 30
             ) {
                 appState.audioCaptureService.refreshInputDevices()
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(DoodleTheme.Colors.paperWarm, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(DoodleTheme.Colors.ink.opacity(0.78), lineWidth: DoodleTheme.Stroke.thin)
-        )
+        .padding(.vertical, 4)
         .onAppear {
             appState.audioCaptureService.refreshInputDevices()
         }

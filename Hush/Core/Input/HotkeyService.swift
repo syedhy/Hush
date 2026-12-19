@@ -35,6 +35,28 @@ enum HotkeyTrigger: Codable, Equatable, Hashable, Sendable {
             return modifier.intersection(.relevantMask)
         }
     }
+
+    var binding: HotkeyBinding? {
+        switch self {
+        case let .keyCombo(keyCode, modifiers):
+            return HotkeyBinding(keyCode: keyCode, modifiers: modifiers)
+        case .modifierOnly:
+            return nil
+        }
+    }
+
+    var keySymbols: [String] {
+        switch self {
+        case let .keyCombo(keyCode, modifiers):
+            return modifiers.intersection(.relevantMask).symbols + [HotkeyValidation.keyDisplayName(for: keyCode)]
+        case let .modifierOnly(keyCode, _):
+            return [HotkeyValidation.keyDisplayName(for: keyCode)]
+        }
+    }
+
+    var displayString: String {
+        keySymbols.joined(separator: " ")
+    }
 }
 
 /// Modifier flags normalized to the subset relevant for global hotkey matching.
@@ -48,6 +70,305 @@ struct HotkeyModifiers: OptionSet, Codable, Hashable, Sendable {
     static let fn = HotkeyModifiers(rawValue: CGEventFlags.maskSecondaryFn.rawValue)
 
     static let relevantMask: HotkeyModifiers = [.command, .option, .control, .shift, .fn]
+
+    /// Ordered macOS modifier glyphs (`⌃`, `⌥`, `⇧`, `⌘`, `Fn`).
+    var symbols: [String] {
+        var result: [String] = []
+        if contains(.control) { result.append("⌃") }
+        if contains(.option) { result.append("⌥") }
+        if contains(.shift) { result.append("⇧") }
+        if contains(.command) { result.append("⌘") }
+        if contains(.fn) { result.append("Fn") }
+        return result
+    }
+
+    static func from(_ flags: NSEvent.ModifierFlags) -> HotkeyModifiers {
+        var result: HotkeyModifiers = []
+        if flags.contains(.command) { result.insert(.command) }
+        if flags.contains(.option) { result.insert(.option) }
+        if flags.contains(.control) { result.insert(.control) }
+        if flags.contains(.shift) { result.insert(.shift) }
+        if flags.contains(.function) { result.insert(.fn) }
+        return result
+    }
+}
+
+/// Serializable global keyboard shortcut binding used for customizable primary dictation
+/// and optional Quick Rewrite shortcuts.
+struct HotkeyBinding: Codable, Equatable, Hashable, Sendable {
+    let keyCode: UInt16
+    let modifiers: HotkeyModifiers
+
+    static let defaultPrimary = HotkeyBinding(
+        keyCode: UInt16(kVK_Space),
+        modifiers: .option
+    )
+
+    static let suggestedRewrite = HotkeyBinding(
+        keyCode: UInt16(kVK_ANSI_R),
+        modifiers: [.option, .shift]
+    )
+
+    init(keyCode: UInt16, modifiers: HotkeyModifiers) {
+        self.keyCode = keyCode
+        self.modifiers = modifiers.intersection(.relevantMask)
+    }
+
+    init(keyCode: UInt16, eventModifiers: NSEvent.ModifierFlags) {
+        self.init(keyCode: keyCode, modifiers: HotkeyModifiers.from(eventModifiers))
+    }
+
+    init?(trigger: HotkeyTrigger) {
+        guard case let .keyCombo(keyCode, modifiers) = trigger else { return nil }
+        self.init(keyCode: keyCode, modifiers: modifiers)
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedKeyCode = try container.decode(UInt16.self, forKey: .keyCode)
+        let decodedModifiers = try container.decode(HotkeyModifiers.self, forKey: .modifiers)
+        self.init(keyCode: decodedKeyCode, modifiers: decodedModifiers)
+    }
+
+    var normalizedModifiers: HotkeyModifiers {
+        modifiers.intersection(.relevantMask)
+    }
+
+    var trigger: HotkeyTrigger {
+        .keyCombo(keyCode: keyCode, modifiers: normalizedModifiers)
+    }
+
+    var modifierSymbols: [String] {
+        normalizedModifiers.symbols
+    }
+
+    var keyDisplayName: String {
+        HotkeyValidation.keyDisplayName(for: keyCode)
+    }
+
+    var displayParts: [String] {
+        modifierSymbols + [keyDisplayName]
+    }
+
+    /// Human-readable shortcut label, e.g. `"⌥ Space"` or `"⌥ ⇧ R"`.
+    var displayString: String {
+        displayParts.joined(separator: " ")
+    }
+
+    var isFunctionKey: Bool {
+        HotkeyValidation.isFunctionKey(keyCode)
+    }
+}
+
+/// Human-readable validation failures for customizable global shortcuts.
+enum HotkeyValidationError: LocalizedError, Equatable, Sendable {
+    case escapeReserved
+    case modifierRequired
+    case systemReserved(shortcut: String, reason: String)
+    case conflictsWithPrimary(shortcut: String)
+    case conflictsWithRewrite(shortcut: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .escapeReserved:
+            return "Escape is reserved to cancel and copy your dictation."
+        case .modifierRequired:
+            return "Include a modifier key (⌃, ⌥, ⇧, or ⌘), or pick a function key (F1–F20)."
+        case let .systemReserved(shortcut, reason):
+            return "\(shortcut) is reserved by macOS (\(reason)). Try another shortcut."
+        case let .conflictsWithPrimary(shortcut):
+            return "\(shortcut) is already used for dictation."
+        case let .conflictsWithRewrite(shortcut):
+            return "\(shortcut) is already used for Quick Rewrite."
+        }
+    }
+}
+
+/// Validation, conflict checking, matching, and keycap formatting helpers for `HotkeyBinding`.
+enum HotkeyValidation {
+    enum Role: Equatable, Sendable {
+        case primary
+        case rewrite
+    }
+
+    private static let functionKeyCodes: Set<UInt16> = [
+        UInt16(kVK_F1), UInt16(kVK_F2), UInt16(kVK_F3), UInt16(kVK_F4),
+        UInt16(kVK_F5), UInt16(kVK_F6), UInt16(kVK_F7), UInt16(kVK_F8),
+        UInt16(kVK_F9), UInt16(kVK_F10), UInt16(kVK_F11), UInt16(kVK_F12),
+        UInt16(kVK_F13), UInt16(kVK_F14), UInt16(kVK_F15), UInt16(kVK_F16),
+        UInt16(kVK_F17), UInt16(kVK_F18), UInt16(kVK_F19), UInt16(kVK_F20)
+    ]
+
+    private static let reservedShortcuts: [HotkeyBinding: String] = [
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_Q), modifiers: .command): "quits apps",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_Q), modifiers: [.command, .shift]): "logs out",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_Q), modifiers: [.control, .command]): "locks your Mac",
+        HotkeyBinding(keyCode: UInt16(kVK_Tab), modifiers: .command): "switches apps",
+        HotkeyBinding(keyCode: UInt16(kVK_Space), modifiers: .command): "opens Spotlight",
+        HotkeyBinding(keyCode: UInt16(kVK_Space), modifiers: .control): "switches input sources",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_W), modifiers: .command): "closes windows",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_H), modifiers: .command): "hides apps",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_M), modifiers: .command): "minimizes windows",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_C), modifiers: .command): "copies text",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_V), modifiers: .command): "pastes text",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_X), modifiers: .command): "cuts text",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_Z), modifiers: .command): "undoes edits",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_A), modifiers: .command): "selects all",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_3), modifiers: [.command, .shift]): "takes a screenshot",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_4), modifiers: [.command, .shift]): "takes a screenshot",
+        HotkeyBinding(keyCode: UInt16(kVK_ANSI_5), modifiers: [.command, .shift]): "opens screenshot tools"
+    ]
+
+    static func validate(
+        _ binding: HotkeyBinding,
+        role: Role = .primary,
+        conflictingWith other: HotkeyBinding? = nil
+    ) -> Result<HotkeyBinding, HotkeyValidationError> {
+        let normalized = HotkeyBinding(keyCode: binding.keyCode, modifiers: binding.modifiers)
+
+        if isEscapeKey(keyCode: normalized.keyCode) {
+            return .failure(.escapeReserved)
+        }
+
+        if normalized.normalizedModifiers.isEmpty && !normalized.isFunctionKey {
+            return .failure(.modifierRequired)
+        }
+
+        if let reason = reservedShortcuts[normalized] {
+            return .failure(.systemReserved(shortcut: normalized.displayString, reason: reason))
+        }
+
+        if let other {
+            let normalizedOther = HotkeyBinding(keyCode: other.keyCode, modifiers: other.modifiers)
+            if normalized == normalizedOther {
+                switch role {
+                case .primary:
+                    return .failure(.conflictsWithRewrite(shortcut: normalized.displayString))
+                case .rewrite:
+                    return .failure(.conflictsWithPrimary(shortcut: normalized.displayString))
+                }
+            }
+        }
+
+        return .success(normalized)
+    }
+
+    static func isFunctionKey(_ keyCode: UInt16) -> Bool {
+        functionKeyCodes.contains(keyCode)
+    }
+
+    static func isEscapeKey(keyCode: UInt16) -> Bool {
+        keyCode == UInt16(kVK_Escape)
+    }
+
+    static func matches(
+        binding: HotkeyBinding,
+        keyCode: UInt16,
+        modifiers: HotkeyModifiers
+    ) -> Bool {
+        keyCode == binding.keyCode
+            && modifiers.intersection(.relevantMask) == binding.normalizedModifiers
+    }
+
+    static func modifierSymbols(for modifiers: HotkeyModifiers) -> [String] {
+        modifiers.intersection(.relevantMask).symbols
+    }
+
+    static func keyDisplayName(for keyCode: UInt16) -> String {
+        switch Int(keyCode) {
+        case kVK_Space: "Space"
+        case kVK_Return: "Return"
+        case kVK_Tab: "Tab"
+        case kVK_Delete: "Delete"
+        case kVK_ForwardDelete: "Fwd Del"
+        case kVK_Escape: "Esc"
+        case kVK_LeftArrow: "←"
+        case kVK_RightArrow: "→"
+        case kVK_UpArrow: "↑"
+        case kVK_DownArrow: "↓"
+        case kVK_Home: "Home"
+        case kVK_End: "End"
+        case kVK_PageUp: "Page Up"
+        case kVK_PageDown: "Page Down"
+        case kVK_F1: "F1"
+        case kVK_F2: "F2"
+        case kVK_F3: "F3"
+        case kVK_F4: "F4"
+        case kVK_F5: "F5"
+        case kVK_F6: "F6"
+        case kVK_F7: "F7"
+        case kVK_F8: "F8"
+        case kVK_F9: "F9"
+        case kVK_F10: "F10"
+        case kVK_F11: "F11"
+        case kVK_F12: "F12"
+        case kVK_F13: "F13"
+        case kVK_F14: "F14"
+        case kVK_F15: "F15"
+        case kVK_F16: "F16"
+        case kVK_F17: "F17"
+        case kVK_F18: "F18"
+        case kVK_F19: "F19"
+        case kVK_F20: "F20"
+        case kVK_ANSI_A: "A"
+        case kVK_ANSI_B: "B"
+        case kVK_ANSI_C: "C"
+        case kVK_ANSI_D: "D"
+        case kVK_ANSI_E: "E"
+        case kVK_ANSI_F: "F"
+        case kVK_ANSI_G: "G"
+        case kVK_ANSI_H: "H"
+        case kVK_ANSI_I: "I"
+        case kVK_ANSI_J: "J"
+        case kVK_ANSI_K: "K"
+        case kVK_ANSI_L: "L"
+        case kVK_ANSI_M: "M"
+        case kVK_ANSI_N: "N"
+        case kVK_ANSI_O: "O"
+        case kVK_ANSI_P: "P"
+        case kVK_ANSI_Q: "Q"
+        case kVK_ANSI_R: "R"
+        case kVK_ANSI_S: "S"
+        case kVK_ANSI_T: "T"
+        case kVK_ANSI_U: "U"
+        case kVK_ANSI_V: "V"
+        case kVK_ANSI_W: "W"
+        case kVK_ANSI_X: "X"
+        case kVK_ANSI_Y: "Y"
+        case kVK_ANSI_Z: "Z"
+        case kVK_ANSI_0: "0"
+        case kVK_ANSI_1: "1"
+        case kVK_ANSI_2: "2"
+        case kVK_ANSI_3: "3"
+        case kVK_ANSI_4: "4"
+        case kVK_ANSI_5: "5"
+        case kVK_ANSI_6: "6"
+        case kVK_ANSI_7: "7"
+        case kVK_ANSI_8: "8"
+        case kVK_ANSI_9: "9"
+        case kVK_ANSI_Minus: "-"
+        case kVK_ANSI_Equal: "="
+        case kVK_ANSI_LeftBracket: "["
+        case kVK_ANSI_RightBracket: "]"
+        case kVK_ANSI_Quote: "'"
+        case kVK_ANSI_Semicolon: ";"
+        case kVK_ANSI_Backslash: "\\"
+        case kVK_ANSI_Comma: ","
+        case kVK_ANSI_Slash: "/"
+        case kVK_ANSI_Period: "."
+        case kVK_ANSI_Grave: "`"
+        case kVK_RightCommand: "Right ⌘"
+        case kVK_Command: "Left ⌘"
+        case kVK_RightOption: "Right ⌥"
+        case kVK_Option: "Left ⌥"
+        case kVK_RightControl: "Right ⌃"
+        case kVK_Control: "Left ⌃"
+        case kVK_RightShift: "Right ⇧"
+        case kVK_Shift: "Left ⇧"
+        case kVK_Function: "Fn"
+        default: "Key \(keyCode)"
+        }
+    }
 }
 
 /// Operating mode for the global dictation hotkey.
@@ -97,10 +418,60 @@ protocol HotkeyControlling: AnyObject, AppResource {
     var trigger: HotkeyTrigger { get set }
     var triggerMode: HotkeyTriggerMode { get set }
     var isDictationActive: Bool { get set }
+    var activeTargetPID: pid_t? { get set }
+    var shouldCaptureEscape: (@Sendable () -> Bool)? { get set }
+    var onManualKeyboardEdit: (@MainActor () -> Void)? { get set }
     var events: AsyncStream<HotkeyEvent> { get }
     func startIfAuthorized(allowListenOnlyFallback: Bool)
     func refreshPermissionsAndTap()
     func stopAndCleanUp()
+}
+
+extension HotkeyControlling {
+    var binding: HotkeyBinding? { trigger.binding }
+    var rewriteBinding: HotkeyBinding? { nil }
+    var activeTargetPID: pid_t? {
+        get { nil }
+        set {}
+    }
+    var shouldCaptureEscape: (@Sendable () -> Bool)? {
+        get { nil }
+        set {}
+    }
+    var onManualKeyboardEdit: (@MainActor () -> Void)? {
+        get { nil }
+        set {}
+    }
+    var onRewriteShortcut: (@MainActor () -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    @discardableResult
+    func updateBinding(_ newBinding: HotkeyBinding) -> Result<HotkeyBinding, HotkeyValidationError> {
+        let validation = HotkeyValidation.validate(newBinding, role: .primary, conflictingWith: rewriteBinding)
+        if case let .success(validated) = validation {
+            trigger = validated.trigger
+        }
+        return validation
+    }
+
+    @discardableResult
+    func updateRewriteBinding(_ newBinding: HotkeyBinding?) -> Result<HotkeyBinding?, HotkeyValidationError> {
+        guard let newBinding else {
+            return .success(nil)
+        }
+        return HotkeyValidation.validate(newBinding, role: .rewrite, conflictingWith: trigger.binding)
+            .map { Optional($0) }
+    }
+
+    func clearRewriteBinding() {
+        _ = updateRewriteBinding(nil)
+    }
+
+    func resetBindingToDefault() {
+        _ = updateBinding(.defaultPrimary)
+    }
 }
 
 /// Normalized input event fed into `HotkeyStateMachine`.
@@ -142,40 +513,148 @@ struct HotkeyStateMachineOutput: Equatable, Sendable {
     var shouldSwallow: Bool = false
     var events: [HotkeyEvent] = []
     var didReleasePhysicalKey: Bool = false
+    var didTriggerRewrite: Bool = false
+    var didDetectManualEdit: Bool = false
     var shouldReenableTap: Bool = false
     var shouldRunRecoveryCheck: Bool = false
     var tapDisabledByUser: Bool = false
 }
 
 /// Pure, `Sendable` state machine governing push-to-talk matching, autorepeat filtering,
-/// early modifier release swallowing, self-injected event filtering, and `Esc` gating.
+/// early modifier release swallowing, self-injected event filtering, optional Quick Rewrite
+/// shortcut matching, manual keyboard edit detection, and `Esc` gating.
 struct HotkeyStateMachine: Sendable {
     /// Magic user-data tag (`"HUSH"`) stamped on synthetic events injected by Hush.
     static let syntheticEventUserData: Int64 = 0x4855_5348
-    /// Window during which leftover `Space` autorepeats/keyUp are swallowed after `⌥` lifts early.
+    /// Window during which leftover key autorepeats/keyUp are swallowed after a modifier lifts early.
     static let earlyModifierSwallowWindow: Duration = .milliseconds(500)
+
+    private static let alwaysEditKeyCodes: Set<UInt16> = [
+        UInt16(kVK_Delete),
+        UInt16(kVK_ForwardDelete),
+        UInt16(kVK_Return),
+        UInt16(kVK_ANSI_KeypadEnter)
+    ]
+
+    private static let navigationKeyCodes: Set<UInt16> = [
+        UInt16(kVK_LeftArrow),
+        UInt16(kVK_RightArrow),
+        UInt16(kVK_UpArrow),
+        UInt16(kVK_DownArrow),
+        UInt16(kVK_Home),
+        UInt16(kVK_End)
+    ]
+
+    private static let commandEditShortcutKeyCodes: Set<UInt16> = [
+        UInt16(kVK_ANSI_Z),
+        UInt16(kVK_ANSI_X),
+        UInt16(kVK_ANSI_V),
+        UInt16(kVK_ANSI_A)
+    ]
+
+    private static let typingKeyCodes: Set<UInt16> = [
+        UInt16(kVK_Space),
+        UInt16(kVK_ANSI_A), UInt16(kVK_ANSI_B), UInt16(kVK_ANSI_C), UInt16(kVK_ANSI_D),
+        UInt16(kVK_ANSI_E), UInt16(kVK_ANSI_F), UInt16(kVK_ANSI_G), UInt16(kVK_ANSI_H),
+        UInt16(kVK_ANSI_I), UInt16(kVK_ANSI_J), UInt16(kVK_ANSI_K), UInt16(kVK_ANSI_L),
+        UInt16(kVK_ANSI_M), UInt16(kVK_ANSI_N), UInt16(kVK_ANSI_O), UInt16(kVK_ANSI_P),
+        UInt16(kVK_ANSI_Q), UInt16(kVK_ANSI_R), UInt16(kVK_ANSI_S), UInt16(kVK_ANSI_T),
+        UInt16(kVK_ANSI_U), UInt16(kVK_ANSI_V), UInt16(kVK_ANSI_W), UInt16(kVK_ANSI_X),
+        UInt16(kVK_ANSI_Y), UInt16(kVK_ANSI_Z),
+        UInt16(kVK_ANSI_0), UInt16(kVK_ANSI_1), UInt16(kVK_ANSI_2), UInt16(kVK_ANSI_3),
+        UInt16(kVK_ANSI_4), UInt16(kVK_ANSI_5), UInt16(kVK_ANSI_6), UInt16(kVK_ANSI_7),
+        UInt16(kVK_ANSI_8), UInt16(kVK_ANSI_9),
+        UInt16(kVK_ANSI_Minus), UInt16(kVK_ANSI_Equal),
+        UInt16(kVK_ANSI_LeftBracket), UInt16(kVK_ANSI_RightBracket),
+        UInt16(kVK_ANSI_Quote), UInt16(kVK_ANSI_Semicolon),
+        UInt16(kVK_ANSI_Backslash), UInt16(kVK_ANSI_Comma),
+        UInt16(kVK_ANSI_Slash), UInt16(kVK_ANSI_Period),
+        UInt16(kVK_ANSI_Grave), UInt16(kVK_ISO_Section),
+        UInt16(kVK_ANSI_Keypad0), UInt16(kVK_ANSI_Keypad1), UInt16(kVK_ANSI_Keypad2),
+        UInt16(kVK_ANSI_Keypad3), UInt16(kVK_ANSI_Keypad4), UInt16(kVK_ANSI_Keypad5),
+        UInt16(kVK_ANSI_Keypad6), UInt16(kVK_ANSI_Keypad7), UInt16(kVK_ANSI_Keypad8),
+        UInt16(kVK_ANSI_Keypad9), UInt16(kVK_ANSI_KeypadDecimal),
+        UInt16(kVK_ANSI_KeypadMultiply), UInt16(kVK_ANSI_KeypadPlus),
+        UInt16(kVK_ANSI_KeypadClear), UInt16(kVK_ANSI_KeypadDivide),
+        UInt16(kVK_ANSI_KeypadMinus), UInt16(kVK_ANSI_KeypadEquals)
+    ]
+
+    /// Returns `true` when the key-down event represents manual typing, navigation, or editing
+    /// inside a text field (excluding Hush/system shortcuts like `⌘C`, `⌘Space`, `⌘Tab`, `⌃Arrow`, and `Esc`).
+    static func isManualEditKey(keyCode: UInt16, modifiers: HotkeyModifiers) -> Bool {
+        if HotkeyValidation.isEscapeKey(keyCode: keyCode) {
+            return false
+        }
+        let masked = modifiers.intersection(.relevantMask)
+        if alwaysEditKeyCodes.contains(keyCode) {
+            return true
+        }
+        if keyCode == UInt16(kVK_Tab) {
+            return !masked.contains(.command) && !masked.contains(.control)
+        }
+        if navigationKeyCodes.contains(keyCode) {
+            return !masked.contains(.control)
+        }
+        if masked.contains(.command) {
+            return !masked.contains(.control) && commandEditShortcutKeyCodes.contains(keyCode)
+        }
+        if masked.contains(.control) {
+            return false
+        }
+        return typingKeyCodes.contains(keyCode)
+    }
 
     private(set) var trigger: HotkeyTrigger
     private(set) var triggerMode: HotkeyTriggerMode
+    private(set) var rewriteBinding: HotkeyBinding?
     var isDictationActive: Bool
+    var shouldCaptureEscape: (@Sendable () -> Bool)?
+    var shouldDetectManualEdit: (@Sendable () -> Bool)?
     private(set) var isPressed: Bool = false
 
     private var activeComboKeyCode: UInt16?
     private var swallowingReleasedKeyCode: UInt16?
     private var swallowingKeyUpDeadline: ContinuousClock.Instant?
     private var swallowingEscapeKeyUpUntil: ContinuousClock.Instant?
+    private var isRewriteKeyHeld: Bool = false
+    private var swallowingRewriteKeyCode: UInt16?
+    private var swallowingRewriteKeyUpDeadline: ContinuousClock.Instant?
 
     init(
         trigger: HotkeyTrigger = .optionSpace,
         triggerMode: HotkeyTriggerMode = .toggle,
-        isDictationActive: Bool = false
+        rewriteBinding: HotkeyBinding? = nil,
+        isDictationActive: Bool = false,
+        shouldCaptureEscape: (@Sendable () -> Bool)? = nil,
+        shouldDetectManualEdit: (@Sendable () -> Bool)? = nil
     ) {
         self.trigger = trigger
         self.triggerMode = triggerMode
+        self.rewriteBinding = rewriteBinding
         self.isDictationActive = isDictationActive
+        self.shouldCaptureEscape = shouldCaptureEscape
+        self.shouldDetectManualEdit = shouldDetectManualEdit
     }
 
-    mutating func process(_ rawEvent: HotkeyRawEvent) -> HotkeyStateMachineOutput {
+    func matchesPrimaryOrRewrite(keyCode: UInt16, modifiers: HotkeyModifiers) -> Bool {
+        let masked = modifiers.intersection(.relevantMask)
+        if case let .keyCombo(targetKeyCode, requiredModifiers) = trigger,
+           keyCode == targetKeyCode,
+           masked == requiredModifiers.intersection(.relevantMask) {
+            return true
+        }
+        if let rewriteBinding,
+           HotkeyValidation.matches(binding: rewriteBinding, keyCode: keyCode, modifiers: masked) {
+            return true
+        }
+        return false
+    }
+
+    mutating func process(
+        _ rawEvent: HotkeyRawEvent,
+        allowEscapeCapture: Bool? = nil,
+        allowManualEditDetection: Bool? = nil
+    ) -> HotkeyStateMachineOutput {
         switch rawEvent.kind {
         case .tapDisabledByTimeout:
             return HotkeyStateMachineOutput(
@@ -202,7 +681,11 @@ struct HotkeyStateMachine: Sendable {
 
         let maskedModifiers = rawEvent.modifiers.intersection(.relevantMask)
 
-        if let escapeOutput = handleEscapeIfApplicable(rawEvent, maskedModifiers: maskedModifiers) {
+        if let escapeOutput = handleEscapeIfApplicable(
+            rawEvent,
+            maskedModifiers: maskedModifiers,
+            allowEscapeCapture: allowEscapeCapture
+        ) {
             return escapeOutput
         }
 
@@ -210,22 +693,40 @@ struct HotkeyStateMachine: Sendable {
             return leftoverOutput
         }
 
+        if let rewriteOutput = handleRewriteIfApplicable(rawEvent, maskedModifiers: maskedModifiers) {
+            return rewriteOutput
+        }
+
+        var output: HotkeyStateMachineOutput
         switch trigger {
         case let .keyCombo(targetKeyCode, requiredModifiers):
-            return processKeyCombo(
+            output = processKeyCombo(
                 rawEvent,
                 targetKeyCode: targetKeyCode,
                 requiredModifiers: requiredModifiers.intersection(.relevantMask),
                 maskedModifiers: maskedModifiers
             )
         case let .modifierOnly(targetKeyCode, requiredModifier):
-            return processModifierOnly(
+            output = processModifierOnly(
                 rawEvent,
                 targetKeyCode: targetKeyCode,
                 requiredModifier: requiredModifier.intersection(.relevantMask),
                 maskedModifiers: maskedModifiers
             )
         }
+
+        if isDictationActive,
+           rawEvent.kind == .keyDown,
+           !output.shouldSwallow,
+           output.events.isEmpty,
+           !output.didTriggerRewrite,
+           !matchesPrimaryOrRewrite(keyCode: rawEvent.keyCode, modifiers: maskedModifiers),
+           Self.isManualEditKey(keyCode: rawEvent.keyCode, modifiers: maskedModifiers),
+           allowManualEditDetection ?? (shouldDetectManualEdit?() ?? true) {
+            output.didDetectManualEdit = true
+        }
+
+        return output
     }
 
     mutating func forceRelease(
@@ -253,6 +754,14 @@ struct HotkeyStateMachine: Sendable {
         return releaseEvent
     }
 
+    mutating func updateRewriteBinding(_ newBinding: HotkeyBinding?) {
+        guard newBinding != rewriteBinding else { return }
+        rewriteBinding = newBinding
+        isRewriteKeyHeld = false
+        swallowingRewriteKeyCode = nil
+        swallowingRewriteKeyUpDeadline = nil
+    }
+
     mutating func updateTriggerMode(
         _ newMode: HotkeyTriggerMode,
         at timestamp: ContinuousClock.Instant = .now
@@ -273,13 +782,18 @@ struct HotkeyStateMachine: Sendable {
         if let escDeadline = swallowingEscapeKeyUpUntil, timestamp >= escDeadline {
             swallowingEscapeKeyUpUntil = nil
         }
+        if let rewriteDeadline = swallowingRewriteKeyUpDeadline, timestamp >= rewriteDeadline {
+            swallowingRewriteKeyCode = nil
+            swallowingRewriteKeyUpDeadline = nil
+        }
     }
 
     private mutating func handleEscapeIfApplicable(
         _ rawEvent: HotkeyRawEvent,
-        maskedModifiers: HotkeyModifiers
+        maskedModifiers: HotkeyModifiers,
+        allowEscapeCapture: Bool?
     ) -> HotkeyStateMachineOutput? {
-        guard rawEvent.keyCode == UInt16(kVK_Escape) else { return nil }
+        guard HotkeyValidation.isEscapeKey(keyCode: rawEvent.keyCode) else { return nil }
 
         if rawEvent.kind == .keyUp, swallowingEscapeKeyUpUntil != nil {
             swallowingEscapeKeyUpUntil = nil
@@ -288,11 +802,18 @@ struct HotkeyStateMachine: Sendable {
 
         guard isDictationActive else { return nil }
 
+        // Never intercept macOS Force Quit (⌘⌥Esc), even if the primary shortcut uses ⌘⌥.
+        guard !maskedModifiers.contains([.command, .option]) else { return nil }
+
         let allowedModifiers = maskedModifiers.subtracting(trigger.requiredModifiers).isEmpty
         guard allowedModifiers else { return nil }
 
         switch rawEvent.kind {
         case .keyDown:
+            let canCapture = allowEscapeCapture ?? (shouldCaptureEscape?() ?? true)
+            guard canCapture else {
+                return HotkeyStateMachineOutput(shouldSwallow: false)
+            }
             if rawEvent.isAutorepeat {
                 return HotkeyStateMachineOutput(shouldSwallow: true)
             }
@@ -312,6 +833,69 @@ struct HotkeyStateMachine: Sendable {
                 didReleasePhysicalKey: wasPressed
             )
         case .keyUp, .flagsChanged, .tapDisabledByTimeout, .tapDisabledByUserInput:
+            return nil
+        }
+    }
+
+    private mutating func handleRewriteIfApplicable(
+        _ rawEvent: HotkeyRawEvent,
+        maskedModifiers: HotkeyModifiers
+    ) -> HotkeyStateMachineOutput? {
+        if let rewriteKey = swallowingRewriteKeyCode, rawEvent.keyCode == rewriteKey {
+            switch rawEvent.kind {
+            case .keyUp:
+                isRewriteKeyHeld = false
+                swallowingRewriteKeyCode = nil
+                swallowingRewriteKeyUpDeadline = nil
+                return HotkeyStateMachineOutput(shouldSwallow: true)
+            case .keyDown:
+                if rawEvent.isAutorepeat || isRewriteKeyHeld {
+                    return HotkeyStateMachineOutput(shouldSwallow: true)
+                }
+                swallowingRewriteKeyCode = nil
+                swallowingRewriteKeyUpDeadline = nil
+            case .flagsChanged, .tapDisabledByTimeout, .tapDisabledByUserInput:
+                break
+            }
+        }
+
+        guard let rewrite = rewriteBinding,
+              rewrite != trigger.binding else {
+            return nil
+        }
+
+        switch rawEvent.kind {
+        case .keyDown:
+            guard HotkeyValidation.matches(binding: rewrite, keyCode: rawEvent.keyCode, modifiers: maskedModifiers) else {
+                return nil
+            }
+            if rawEvent.isAutorepeat || isRewriteKeyHeld {
+                return HotkeyStateMachineOutput(shouldSwallow: true)
+            }
+            isRewriteKeyHeld = true
+            swallowingRewriteKeyCode = rewrite.keyCode
+            swallowingRewriteKeyUpDeadline = nil
+            return HotkeyStateMachineOutput(shouldSwallow: true, didTriggerRewrite: true)
+
+        case .keyUp:
+            guard isRewriteKeyHeld, rawEvent.keyCode == rewrite.keyCode else {
+                return nil
+            }
+            isRewriteKeyHeld = false
+            swallowingRewriteKeyCode = nil
+            swallowingRewriteKeyUpDeadline = nil
+            return HotkeyStateMachineOutput(shouldSwallow: true)
+
+        case .flagsChanged:
+            guard isRewriteKeyHeld, !maskedModifiers.contains(rewrite.normalizedModifiers) else {
+                return nil
+            }
+            isRewriteKeyHeld = false
+            swallowingRewriteKeyCode = rewrite.keyCode
+            swallowingRewriteKeyUpDeadline = rawEvent.receivedAt + Self.earlyModifierSwallowWindow
+            return nil
+
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
             return nil
         }
     }
@@ -461,6 +1045,8 @@ struct HotkeyStateMachine: Sendable {
 enum HotkeyTapSignal: Sendable {
     case event(HotkeyEvent)
     case physicalReleased
+    case rewriteTriggered
+    case manualKeyboardEdit
     case checkHealth
     case disabledByUserInput
 }
@@ -497,16 +1083,27 @@ protocol HotkeyTapBackend: AnyObject, Sendable {
     var mode: HotkeyTapMode { get }
     var isTapEnabled: Bool { get }
     func updateTrigger(_ trigger: HotkeyTrigger) -> HotkeyEvent?
+    func updateRewriteBinding(_ binding: HotkeyBinding?)
     func updateTriggerMode(_ triggerMode: HotkeyTriggerMode) -> HotkeyEvent?
     func updateDictationActive(_ isActive: Bool)
+    func updateActiveTargetPID(_ pid: pid_t?)
+    func updateShouldCaptureEscape(_ predicate: (@Sendable () -> Bool)?)
     func forceRelease(reason: HotkeyReleaseReason) -> HotkeyEvent?
     func stop()
+}
+
+extension HotkeyTapBackend {
+    func updateRewriteBinding(_ binding: HotkeyBinding?) {}
+    func updateActiveTargetPID(_ pid: pid_t?) {}
+    func updateShouldCaptureEscape(_ predicate: (@Sendable () -> Bool)?) {}
 }
 
 /// Thread-safe `CGEventTap` backend running on a dedicated `.userInteractive` `CFRunLoop` thread.
 private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
     struct LockedState: Sendable {
         var machine: HotkeyStateMachine
+        var activeTargetPID: pid_t? = nil
+        var shouldCaptureEscape: (@Sendable () -> Bool)? = nil
         var isStopping: Bool = false
     }
 
@@ -523,6 +1120,7 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
         mode: HotkeyTapMode,
         trigger: HotkeyTrigger,
         triggerMode: HotkeyTriggerMode,
+        rewriteBinding: HotkeyBinding?,
         isDictationActive: Bool,
         signalContinuation: AsyncStream<HotkeyTapSignal>.Continuation
     ) {
@@ -532,6 +1130,7 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
                 machine: HotkeyStateMachine(
                     trigger: trigger,
                     triggerMode: triggerMode,
+                    rewriteBinding: rewriteBinding,
                     isDictationActive: isDictationActive
                 )
             )
@@ -550,6 +1149,7 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
         mode: HotkeyTapMode,
         trigger: HotkeyTrigger,
         triggerMode: HotkeyTriggerMode = .toggle,
+        rewriteBinding: HotkeyBinding? = nil,
         isDictationActive: Bool,
         signalContinuation: AsyncStream<HotkeyTapSignal>.Continuation
     ) -> CGEventTapBackend? {
@@ -557,6 +1157,7 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
             mode: mode,
             trigger: trigger,
             triggerMode: triggerMode,
+            rewriteBinding: rewriteBinding,
             isDictationActive: isDictationActive,
             signalContinuation: signalContinuation
         )
@@ -570,6 +1171,12 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
         }
     }
 
+    func updateRewriteBinding(_ binding: HotkeyBinding?) {
+        stateLock.withLock { state in
+            state.machine.updateRewriteBinding(binding)
+        }
+    }
+
     func updateTriggerMode(_ triggerMode: HotkeyTriggerMode) -> HotkeyEvent? {
         let now = ContinuousClock.now
         return stateLock.withLock { state in
@@ -580,6 +1187,18 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
     func updateDictationActive(_ isActive: Bool) {
         stateLock.withLock { state in
             state.machine.isDictationActive = isActive
+        }
+    }
+
+    func updateActiveTargetPID(_ pid: pid_t?) {
+        stateLock.withLock { state in
+            state.activeTargetPID = pid
+        }
+    }
+
+    func updateShouldCaptureEscape(_ predicate: (@Sendable () -> Bool)?) {
+        stateLock.withLock { state in
+            state.shouldCaptureEscape = predicate
         }
     }
 
@@ -696,11 +1315,61 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
+        let probePlan = stateLock.withLock { state -> (
+            isStopping: Bool,
+            checkEscape: Bool,
+            checkManualEdit: Bool,
+            targetPID: pid_t?,
+            customEscapeCheck: (@Sendable () -> Bool)?
+        ) in
+            if state.isStopping {
+                return (true, false, false, nil, nil)
+            }
+            guard state.machine.isDictationActive,
+                  rawEvent.userData != HotkeyStateMachine.syntheticEventUserData,
+                  rawEvent.kind == .keyDown else {
+                return (false, false, false, nil, nil)
+            }
+            let masked = rawEvent.modifiers.intersection(.relevantMask)
+            let isEscape = HotkeyValidation.isEscapeKey(keyCode: rawEvent.keyCode)
+            let isCandidateEdit = !isEscape
+                && HotkeyStateMachine.isManualEditKey(keyCode: rawEvent.keyCode, modifiers: masked)
+                && !state.machine.matchesPrimaryOrRewrite(keyCode: rawEvent.keyCode, modifiers: masked)
+            return (
+                false,
+                isEscape,
+                isCandidateEdit,
+                state.activeTargetPID,
+                state.shouldCaptureEscape
+            )
+        }
+
+        guard !probePlan.isStopping else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Evaluate window/frontmost checks outside stateLock to avoid holding the lock during WindowServer calls.
+        let allowEscapeCapture: Bool? = probePlan.checkEscape
+            ? (probePlan.customEscapeCheck?()
+                ?? HotkeyService.defaultShouldCaptureEscape(targetPID: probePlan.targetPID))
+            : nil
+
+        let allowManualEditDetection: Bool? = probePlan.checkManualEdit
+            ? HotkeyService.defaultShouldDetectManualEdit(targetPID: probePlan.targetPID)
+            : nil
+
         let (output, isStopping) = stateLock.withLock { state -> (HotkeyStateMachineOutput, Bool) in
             if state.isStopping {
                 return (HotkeyStateMachineOutput(shouldSwallow: false), true)
             }
-            return (state.machine.process(rawEvent), false)
+            return (
+                state.machine.process(
+                    rawEvent,
+                    allowEscapeCapture: allowEscapeCapture,
+                    allowManualEditDetection: allowManualEditDetection
+                ),
+                false
+            )
         }
 
         guard !isStopping else {
@@ -719,6 +1388,12 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
         }
         if output.didReleasePhysicalKey {
             signalContinuation.yield(.physicalReleased)
+        }
+        if output.didTriggerRewrite {
+            signalContinuation.yield(.rewriteTriggered)
+        }
+        if output.didDetectManualEdit {
+            signalContinuation.yield(.manualKeyboardEdit)
         }
         if output.shouldRunRecoveryCheck {
             signalContinuation.yield(.checkHealth)
@@ -814,7 +1489,81 @@ private final class LocalEventMonitorHolder: @unchecked Sendable {
 @MainActor
 @Observable
 final class HotkeyService: HotkeyControlling {
+    static let primaryBindingDefaultsKey = "hush.hotkey.primaryBinding"
+    static let rewriteBindingDefaultsKey = "hush.hotkey.rewriteBinding"
     private static let escapeDeduplicationWindow: Duration = .milliseconds(50)
+
+    nonisolated private static let launcherOverlayOwnerNames: Set<String> = [
+        "Spotlight",
+        "Raycast",
+        "Alfred",
+        "CoreServicesUIAgent"
+    ]
+
+    /// Returns `true` when an on-screen launcher or system overlay window (Spotlight, Raycast,
+    /// Alfred, CoreServicesUIAgent) is currently visible and should receive keyboard input directly.
+    nonisolated static func isLauncherOverlayVisible() -> Bool {
+        guard let windowList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return false
+        }
+
+        for info in windowList {
+            guard let ownerName = info[kCGWindowOwnerName as String] as? String,
+                  launcherOverlayOwnerNames.contains(ownerName) else {
+                continue
+            }
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 {
+                continue
+            }
+            if let isOnscreen = info[kCGWindowIsOnscreen as String] as? Bool, !isOnscreen {
+                continue
+            }
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 0 else {
+                continue
+            }
+            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+                continue
+            }
+            if bounds.width > 80 && bounds.height > 30 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Default check determining whether `Esc` should cancel active dictation or pass through
+    /// to Spotlight, Raycast, Alfred, CoreServicesUIAgent, or another foreground application.
+    nonisolated static func defaultShouldCaptureEscape(targetPID: pid_t?) -> Bool {
+        if isLauncherOverlayVisible() {
+            return false
+        }
+        if let targetPID,
+           let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+            let selfPID = ProcessInfo.processInfo.processIdentifier
+            if frontmostPID != targetPID && frontmostPID != selfPID {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Default check determining whether manual keyboard edits during dictation belong to the target app.
+    nonisolated static func defaultShouldDetectManualEdit(targetPID: pid_t?) -> Bool {
+        if isLauncherOverlayVisible() {
+            return false
+        }
+        guard let targetPID else {
+            return true
+        }
+        guard let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+            return false
+        }
+        return frontmostPID == targetPID
+    }
 
     typealias BackendFactory = @MainActor (
         _ mode: HotkeyTapMode,
@@ -841,6 +1590,18 @@ final class HotkeyService: HotkeyControlling {
         }
     }
 
+    /// The current customizable key-combo binding for dictation, or `nil` when using a modifier-only trigger.
+    var binding: HotkeyBinding? {
+        trigger.binding
+    }
+
+    /// Optional global shortcut dedicated to Quick Rewrite.
+    private(set) var rewriteBinding: HotkeyBinding?
+
+    /// Invoked on `@MainActor` when the optional Quick Rewrite global shortcut is pressed.
+    @ObservationIgnored
+    var onRewriteShortcut: (@MainActor () -> Void)?
+
     var triggerMode: HotkeyTriggerMode {
         didSet {
             guard triggerMode != oldValue else { return }
@@ -862,6 +1623,28 @@ final class HotkeyService: HotkeyControlling {
         }
     }
 
+    /// Process identifier of the app that owns the active dictation target field, if known.
+    @ObservationIgnored
+    var activeTargetPID: pid_t? = nil {
+        didSet {
+            backend?.updateActiveTargetPID(activeTargetPID)
+        }
+    }
+
+    /// Optional override deciding whether `Esc` cancels dictation (`true`) or passes through (`false`).
+    /// When `nil`, `HotkeyService.defaultShouldCaptureEscape(targetPID:)` is used.
+    @ObservationIgnored
+    var shouldCaptureEscape: (@Sendable () -> Bool)? = nil {
+        didSet {
+            backend?.updateShouldCaptureEscape(shouldCaptureEscape)
+        }
+    }
+
+    /// Invoked on `@MainActor` (coalesced, non-blocking) when the user manually types, navigates,
+    /// or edits text in the target app during active dictation.
+    @ObservationIgnored
+    var onManualKeyboardEdit: (@MainActor () -> Void)?
+
     let events: AsyncStream<HotkeyEvent>
 
     @ObservationIgnored
@@ -874,6 +1657,8 @@ final class HotkeyService: HotkeyControlling {
     private let systemInputProbe: SystemInputProbe
     @ObservationIgnored
     private let watchdogInterval: Duration
+    @ObservationIgnored
+    private let userDefaults: UserDefaults?
     @ObservationIgnored
     private var allowListenOnlyFallback: Bool = false
 
@@ -889,17 +1674,44 @@ final class HotkeyService: HotkeyControlling {
     private var localEscapeMonitorHolder: LocalEventMonitorHolder?
     @ObservationIgnored
     private var lastEscapeEmissionTime: ContinuousClock.Instant?
+    @ObservationIgnored
+    private var pendingManualEditTask: Task<Void, Never>?
 
     convenience init(
         permissionsService: (any PermissionProviding)? = nil,
         trigger: HotkeyTrigger = .optionSpace,
         triggerMode: HotkeyTriggerMode = .toggle,
+        rewriteBinding: HotkeyBinding? = nil,
+        userDefaults: UserDefaults? = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil ? .standard : nil,
         observeSystemNotifications: Bool = true
     ) {
+        let resolvedTrigger: HotkeyTrigger
+        if trigger == .optionSpace,
+           let userDefaults,
+           let savedPrimary = Self.loadPrimaryBinding(from: userDefaults),
+           case .success = HotkeyValidation.validate(savedPrimary, role: .primary) {
+            resolvedTrigger = savedPrimary.trigger
+        } else {
+            resolvedTrigger = trigger
+        }
+
+        let resolvedRewrite: HotkeyBinding?
+        if let rewriteBinding {
+            resolvedRewrite = rewriteBinding
+        } else if let userDefaults,
+                  let savedRewrite = Self.loadRewriteBinding(from: userDefaults),
+                  case .success = HotkeyValidation.validate(savedRewrite, role: .rewrite, conflictingWith: resolvedTrigger.binding) {
+            resolvedRewrite = savedRewrite
+        } else {
+            resolvedRewrite = nil
+        }
+
         self.init(
             permissionsService: permissionsService,
-            trigger: trigger,
+            trigger: resolvedTrigger,
             triggerMode: triggerMode,
+            rewriteBinding: resolvedRewrite,
+            userDefaults: userDefaults,
             observeSystemNotifications: observeSystemNotifications,
             watchdogInterval: .milliseconds(150),
             systemInputProbe: { HotkeySystemInputSnapshot.live(for: $0) },
@@ -908,6 +1720,7 @@ final class HotkeyService: HotkeyControlling {
                     mode: mode,
                     trigger: trigger,
                     triggerMode: triggerMode,
+                    rewriteBinding: nil,
                     isDictationActive: isDictationActive,
                     signalContinuation: continuation
                 )
@@ -919,6 +1732,8 @@ final class HotkeyService: HotkeyControlling {
         permissionsService: (any PermissionProviding)? = nil,
         trigger: HotkeyTrigger = .optionSpace,
         triggerMode: HotkeyTriggerMode = .toggle,
+        rewriteBinding: HotkeyBinding? = nil,
+        userDefaults: UserDefaults? = nil,
         observeSystemNotifications: Bool = true,
         watchdogInterval: Duration = .milliseconds(150),
         systemInputProbe: @escaping SystemInputProbe,
@@ -927,6 +1742,8 @@ final class HotkeyService: HotkeyControlling {
         self.permissionsService = permissionsService ?? PermissionsService()
         self.trigger = trigger
         self.triggerMode = triggerMode
+        self.rewriteBinding = rewriteBinding
+        self.userDefaults = userDefaults
         self.watchdogInterval = watchdogInterval
         self.systemInputProbe = systemInputProbe
         self.backendFactory = backendFactory
@@ -943,12 +1760,66 @@ final class HotkeyService: HotkeyControlling {
         }
     }
 
+    static func loadPrimaryBinding(from userDefaults: UserDefaults) -> HotkeyBinding? {
+        guard let data = userDefaults.data(forKey: primaryBindingDefaultsKey) else { return nil }
+        return try? JSONDecoder().decode(HotkeyBinding.self, from: data)
+    }
+
+    static func loadRewriteBinding(from userDefaults: UserDefaults) -> HotkeyBinding? {
+        guard let data = userDefaults.data(forKey: rewriteBindingDefaultsKey) else { return nil }
+        return try? JSONDecoder().decode(HotkeyBinding.self, from: data)
+    }
+
+    /// Validates, applies immediately to the live event tap, and persists the primary dictation shortcut.
+    @discardableResult
+    func updateBinding(_ newBinding: HotkeyBinding) -> Result<HotkeyBinding, HotkeyValidationError> {
+        let result = HotkeyValidation.validate(newBinding, role: .primary, conflictingWith: rewriteBinding)
+        guard case let .success(validated) = result else {
+            return result
+        }
+        trigger = validated.trigger
+        if let userDefaults, let encoded = try? JSONEncoder().encode(validated) {
+            userDefaults.set(encoded, forKey: Self.primaryBindingDefaultsKey)
+        }
+        return .success(validated)
+    }
+
+    /// Validates, applies immediately to the live event tap, and persists the optional Quick Rewrite shortcut.
+    @discardableResult
+    func updateRewriteBinding(_ newBinding: HotkeyBinding?) -> Result<HotkeyBinding?, HotkeyValidationError> {
+        guard let newBinding else {
+            rewriteBinding = nil
+            backend?.updateRewriteBinding(nil)
+            userDefaults?.removeObject(forKey: Self.rewriteBindingDefaultsKey)
+            return .success(nil)
+        }
+        let result = HotkeyValidation.validate(newBinding, role: .rewrite, conflictingWith: trigger.binding)
+        guard case let .success(validated) = result else {
+            return result.map { Optional($0) }
+        }
+        rewriteBinding = validated
+        backend?.updateRewriteBinding(validated)
+        if let userDefaults, let encoded = try? JSONEncoder().encode(validated) {
+            userDefaults.set(encoded, forKey: Self.rewriteBindingDefaultsKey)
+        }
+        return .success(validated)
+    }
+
+    func clearRewriteBinding() {
+        _ = updateRewriteBinding(nil)
+    }
+
+    func resetBindingToDefault() {
+        _ = updateBinding(.defaultPrimary)
+    }
+
     deinit {
         for task in observerTasks {
             task.cancel()
         }
         watchdogTask?.cancel()
         signalTask?.cancel()
+        pendingManualEditTask?.cancel()
         backend?.stop()
         localEscapeMonitorHolder?.invalidate()
         eventContinuation.finish()
@@ -969,6 +1840,8 @@ final class HotkeyService: HotkeyControlling {
     /// Synchronously tears down the active event tap and releases any held push-to-talk state.
     func stopAndCleanUp() {
         stopWatchdog()
+        pendingManualEditTask?.cancel()
+        pendingManualEditTask = nil
         releaseActiveHoldIfNeeded(reason: .tapReconfigured)
         tearDownBackend()
         state = .stopped
@@ -1026,6 +1899,9 @@ final class HotkeyService: HotkeyControlling {
             return
         }
 
+        newBackend.updateRewriteBinding(rewriteBinding)
+        newBackend.updateActiveTargetPID(activeTargetPID)
+        newBackend.updateShouldCaptureEscape(shouldCaptureEscape)
         backend = newBackend
         state = .active(mode: desiredMode, isPressed: false)
 
@@ -1052,6 +1928,10 @@ final class HotkeyService: HotkeyControlling {
             if case let .active(mode, _) = state {
                 state = .active(mode: mode, isPressed: false)
             }
+        case .rewriteTriggered:
+            onRewriteShortcut?()
+        case .manualKeyboardEdit:
+            notifyManualKeyboardEdit()
         case .checkHealth:
             if triggerMode == .hold {
                 runHoldWatchdogCheck()
@@ -1094,8 +1974,14 @@ final class HotkeyService: HotkeyControlling {
     ) -> Bool {
         guard isDictationActive,
               isAppActive,
-              keyCode == UInt16(kVK_Escape),
+              HotkeyValidation.isEscapeKey(keyCode: keyCode),
+              !modifiers.intersection(.relevantMask).contains([.command, .option]),
               modifiers.intersection(.relevantMask).subtracting(trigger.requiredModifiers).isEmpty else {
+            return false
+        }
+
+        let canCapture = shouldCaptureEscape?() ?? Self.defaultShouldCaptureEscape(targetPID: activeTargetPID)
+        guard canCapture else {
             return false
         }
 
@@ -1105,6 +1991,15 @@ final class HotkeyService: HotkeyControlling {
 
         emitEscapeIfNotDuplicate(at: receivedAt)
         return true
+    }
+
+    private func notifyManualKeyboardEdit() {
+        guard pendingManualEditTask == nil else { return }
+        pendingManualEditTask = Task { @MainActor [weak self] in
+            defer { self?.pendingManualEditTask = nil }
+            guard let self, self.isDictationActive else { return }
+            self.onManualKeyboardEdit?()
+        }
     }
 
     private func emitEscapeIfNotDuplicate(at timestamp: ContinuousClock.Instant) {
@@ -1256,7 +2151,7 @@ final class HotkeyService: HotkeyControlling {
             let isAutorepeat = event.isARepeat
             let shouldSwallow: Bool = MainActor.assumeIsolated {
                 guard let self else { return false }
-                let modifiers = Self.hotkeyModifiers(from: modifierFlags)
+                let modifiers = HotkeyModifiers.from(modifierFlags)
                 return self.processLocalEscapeKeyDown(
                     keyCode: keyCode,
                     modifiers: modifiers,
@@ -1267,16 +2162,6 @@ final class HotkeyService: HotkeyControlling {
             return shouldSwallow ? nil : event
         }
         localEscapeMonitorHolder = LocalEventMonitorHolder(monitor)
-    }
-
-    private static func hotkeyModifiers(from flags: NSEvent.ModifierFlags) -> HotkeyModifiers {
-        var result: HotkeyModifiers = []
-        if flags.contains(.command) { result.insert(.command) }
-        if flags.contains(.option) { result.insert(.option) }
-        if flags.contains(.control) { result.insert(.control) }
-        if flags.contains(.shift) { result.insert(.shift) }
-        if flags.contains(.function) { result.insert(.fn) }
-        return result
     }
 
     private func handleWakeOrActivationNotification() {

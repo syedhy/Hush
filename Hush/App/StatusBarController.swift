@@ -15,7 +15,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, AppResource {
     private let statusSummaryItem: NSMenuItem = {
         let item = NSMenuItem(title: "Hush — Ready", action: nil, keyEquivalent: "")
         item.image = StatusBarController.menuSymbol("waveform", accessibilityLabel: "Hush Status")
-        item.toolTip = "Ready — Press ⌥Space to start or finish · Esc to cancel & copy"
+        item.toolTip = "Ready — Press your dictation shortcut to start or finish · Esc to cancel & copy"
         return item
     }()
 
@@ -137,7 +137,9 @@ final class StatusBarController: NSObject, NSMenuDelegate, AppResource {
             statusIconDescriptor().symbolName,
             accessibilityLabel: "Hush Status"
         )
-        copyLastTranscriptItem.isEnabled = appState.lastDictation != nil
+        let hasLastDictation = appState.lastDictation != nil
+        copyLastTranscriptItem.isEnabled = hasLastDictation
+        statusSummaryItem.toolTip = "\(currentSummaryTitle()) — Press \(appState.primaryHotkeyBinding.displayString) to start or finish · Esc to cancel & copy"
         textCleanupToggleItem.state = appState.isCleanupEnabled ? .on : .off
 
         switch appState.hotkeyService.state {
@@ -150,11 +152,15 @@ final class StatusBarController: NSObject, NSMenuDelegate, AppResource {
 
     func updateStatusBarAppearance() {
         guard let button = statusItem?.button else { return }
-        let (symbolName, tooltip) = statusIconDescriptor()
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Hush")
-        image?.isTemplate = true
-        button.image = image
-        button.toolTip = tooltip
+        let descriptor = statusIconDescriptor()
+        if let customIcon = descriptor.useCustomTemplate ? Self.customMenuBarIcon() : nil {
+            button.image = customIcon
+        } else {
+            let image = NSImage(systemSymbolName: descriptor.symbolName, accessibilityDescription: "Hush")
+            image?.isTemplate = true
+            button.image = image
+        }
+        button.toolTip = descriptor.tooltip
     }
 
     private func startObservingState() {
@@ -172,6 +178,8 @@ final class StatusBarController: NSObject, NSMenuDelegate, AppResource {
                         _ = self.appState.permissionsService.hasInputMonitoringAccess
                         _ = self.appState.isMainWindowOpen
                         _ = self.appState.isTerminating
+                        _ = self.appState.lastDictation
+                        _ = self.appState.primaryHotkeyBinding
                     } onChange: {
                         continuation.resume(returning: true)
                     }
@@ -197,31 +205,40 @@ final class StatusBarController: NSObject, NSMenuDelegate, AppResource {
         }
     }
 
-    private func statusIconDescriptor() -> (symbolName: String, tooltip: String) {
+    private func statusIconDescriptor() -> (symbolName: String, tooltip: String, useCustomTemplate: Bool) {
+        let shortcut = appState.primaryHotkeyBinding.displayString
         switch appState.dictationCoordinator.state {
         case .arming:
-            return ("waveform.circle.fill", "Hush — Starting Microphone…")
+            return ("waveform.circle.fill", "Hush — Starting Microphone…", true)
         case .listening:
-            return ("waveform.circle.fill", "Hush — Listening (Press ⌥Space to finish · Esc to cancel & copy)")
+            return ("waveform.circle.fill", "Hush — Listening (Press \(shortcut) to finish · Esc to cancel & copy)", true)
         case .processing, .inserting:
-            return ("waveform.circle.fill", "Hush — Finishing…")
+            return ("waveform.circle.fill", "Hush — Finishing…", true)
         case .idle, .notice:
             if !appState.permissionsService.isMicrophoneAuthorized || !appState.permissionsService.isAccessibilityTrusted {
-                return ("exclamationmark.triangle", "Hush — Permissions Needed for ⌥Space")
+                return ("exclamationmark.triangle", "Hush — Permissions Needed for \(shortcut)", false)
             }
 
             switch appState.hotkeyService.state {
             case .permissionRequired:
-                return ("exclamationmark.triangle", "Hush — Accessibility Permission Needed for ⌥Space")
+                return ("exclamationmark.triangle", "Hush — Accessibility Permission Needed for \(shortcut)", false)
             case .failed:
-                return ("exclamationmark.triangle", "Hush — Global Shortcut Unavailable")
+                return ("exclamationmark.triangle", "Hush — Global Shortcut Unavailable", false)
             case .active, .stopped:
                 if case .loading = appState.speechEngineState {
-                    return ("waveform", "Hush — Preparing Voice Model…")
+                    return ("waveform", "Hush — Preparing Voice Model…", true)
                 }
-                return ("waveform", "Ready — Press ⌥Space to start or finish · Esc to cancel & copy")
+                return ("waveform", "Ready — Press \(shortcut) to start or finish · Esc to cancel & copy", true)
             }
         }
+    }
+
+    private static func customMenuBarIcon() -> NSImage? {
+        guard let image = NSImage(named: "MenuBarIcon") else { return nil }
+        let sized = (image.copy() as? NSImage) ?? image
+        sized.size = NSSize(width: 18, height: 18)
+        sized.isTemplate = true
+        return sized
     }
 
     private static func menuSymbol(_ name: String, accessibilityLabel: String) -> NSImage? {

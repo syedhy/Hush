@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isObservingWindowLifecycle = false
     private var hasCompletedEngineUnload = false
     private var isUnloadingForTermination = false
+    private(set) var isExplicitQuitRequested = false
 
     func registerWindowActions(
         openMainWindow: @escaping () -> Void,
@@ -23,6 +24,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) {
         self.openMainWindowAction = openMainWindow
         self.openSettingsAction = openSettings
+    }
+
+    /// Marks an intentional quit initiated from the menu bar (`Quit Hush`) and terminates macOS app execution.
+    func requestExplicitQuit() {
+        isExplicitQuitRequested = true
+        NSApp.terminate(nil)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -34,8 +41,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenSettings: { [weak self] in
                 self?.openSettings()
             },
-            onQuit: {
-                NSApp.terminate(nil)
+            onQuit: { [weak self] in
+                self?.requestExplicitQuit()
             }
         )
         controller.install()
@@ -58,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await self?.appState.loadSpeechModelsIfReady()
         }
         observeMainWindowLifecycle()
+        promptOpenAtLoginIfNeeded()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -72,6 +80,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if appState.keepRunningInMenuBar && !isExplicitQuitRequested {
+            appState.dictationCoordinator.cancelActiveDictation()
+            appState.flushHistory()
+            for window in NSApp.windows where window.identifier?.rawValue == "main" {
+                window.orderOut(nil)
+            }
+            appState.isMainWindowOpen = false
+            NSApp.setActivationPolicy(.accessory)
+            return .terminateCancel
+        }
+
+        appState.flushHistory()
         appState.dictationCoordinator.cancelForQuit()
         appState.tearDownResources()
 
@@ -101,11 +121,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             center.removeObserver(self, name: NSWindow.didBecomeMainNotification, object: nil)
             isObservingWindowLifecycle = false
         }
+        appState.flushHistory()
         appState.dictationCoordinator.cancelForQuit()
         appState.tearDownResources()
     }
 
     func openMainWindow() {
+        NSApp.setActivationPolicy(.regular)
         NSApp.activate()
         if let existing = findMainWindow() {
             if existing.isMiniaturized {
@@ -132,6 +154,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func findMainWindow() -> NSWindow? {
         NSApp.windows.first { window in
             window.identifier?.rawValue == "main"
+        }
+    }
+
+    private func promptOpenAtLoginIfNeeded() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+              appState.shouldPromptOpenAtLogin else {
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.appState.shouldPromptOpenAtLogin else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "Open Hush at Login?"
+            alert.informativeText = "Keep Hush ready in your menu bar whenever you sign in so global dictation works immediately. You can change this anytime in Settings."
+            alert.addButton(withTitle: "Open at Login")
+            alert.addButton(withTitle: "Not Now")
+            let response = alert.runModal()
+            self.appState.markOpenAtLoginPrompted()
+            if response == .alertFirstButtonReturn {
+                self.appState.setOpenAtLogin(true)
+            }
         }
     }
 

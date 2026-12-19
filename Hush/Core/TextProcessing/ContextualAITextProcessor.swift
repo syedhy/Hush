@@ -6,8 +6,8 @@ import FoundationModels
 /// Hybrid text-processing engine that runs deterministic cleanup first and optionally
 /// refines transcripts on-device via Apple `FoundationModels` (`SystemLanguageModel.default`).
 ///
-/// Any model unavailability, error, timeout, or output-guardrail violation falls back seamlessly
-/// to the deterministic cleanup result while always preserving `rawText`.
+/// Any model unavailability, error, timeout, or output-guardrail violation during dictation
+/// falls back seamlessly to the deterministic cleanup result while always preserving `rawText`.
 public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked Sendable {
     public typealias AIResponder = @Sendable (
         _ instructions: String,
@@ -24,14 +24,15 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
 
     public static let systemInstructions: String = """
     You are a strict speech-to-text transcript post-processor.
-    Your ONLY job is to output the corrected transcript text — nothing else.
+    Output ONLY the corrected transcript text — nothing else.
     Rules:
-    - Fix phonetic misrecognitions of proper nouns, anime/cartoon/media titles, people's names, brands, and technical terms ONLY when confident from sentence context.
+    - Fix phonetic misrecognitions (merged or split syllables, homophones) of proper nouns, people, companies, pop-culture/anime/cartoon/show/game titles, and technical terms (e.g. Xcode, SwiftUI, PostgreSQL, Kubernetes, TypeScript, GitHub) when confident from context.
+    - When Vocab hints are provided, use the exact hint spelling if the transcript contains that term or a phonetic misspelling of it. Never insert an unrelated hint.
     - Fix minor grammar or punctuation errors only when clearly needed.
-    - Preserve the speaker's exact meaning, wording, numbers, and voice.
-    - NEVER answer questions, never respond conversationally, never explain, never apologize, and never add new words or sentences.
-    - If a target app name is noted, use it only to disambiguate vocabulary; NEVER insert the app name into the transcript unless the speaker already said it.
-    - Output ONLY the final corrected transcript text with no quotes, labels, or markdown.
+    - Preserve exact meaning, wording, numbers, and line breaks.
+    - NEVER answer questions, converse, explain, apologize, or add new words or sentences.
+    - Use an App hint only to disambiguate vocabulary; NEVER insert the app name unless spoken.
+    - No quotes, labels, or markdown.
     """
 
     /// Returns `true` when Apple `FoundationModels` is supported on this OS and `SystemLanguageModel.default` is available.
@@ -93,7 +94,7 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
     }
 
     /// Runs deterministic cleanup first, then optionally applies on-device `FoundationModels`
-    /// contextual correction with strict timeout and output guardrails.
+    /// contextual correction with custom vocabulary hints, strict timeout, and output guardrails.
     public func processAsync(
         _ rawText: String,
         options: TextProcessingOptions = .default
@@ -108,17 +109,34 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
         guard !baseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !deterministicResult.usedFallback,
               options.useContextualAI,
-              isAvailable,
-              Self.shouldInvokeContextualAI(rawText: rawText, deterministicText: baseText) else {
+              isAvailable else {
+            return deterministicResult
+        }
+
+        let vocabularyHints = VocabularyStore.relevantHints(
+            for: baseText,
+            in: options.vocabularyEntries,
+            maxCount: 12
+        )
+
+        guard Self.shouldInvokeContextualAI(
+            rawText: rawText,
+            deterministicText: baseText,
+            vocabularyHints: vocabularyHints
+        ) else {
             return deterministicResult
         }
 
         let wordCount = baseText.split(whereSeparator: \.isWhitespace).count
         let maxResponseTokens = max(96, wordCount * 3)
-        let prompt = Self.buildPrompt(deterministicText: baseText, targetAppName: options.targetAppName)
+        let prompt = Self.buildPrompt(
+            deterministicText: baseText,
+            targetAppName: options.targetAppName,
+            vocabularyHints: vocabularyHints
+        )
 
         do {
-            let rawModelOutput = try await runWithTimeout { [self] in
+            let rawModelOutput = try await runWithTimeout(seconds: timeoutSeconds) { [self] in
                 if let customResponder = self.customResponder {
                     return try await customResponder(Self.systemInstructions, prompt, maxResponseTokens)
                 }
@@ -135,10 +153,12 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
             return TextProcessingResult(
                 rawText: rawText,
                 processedText: acceptedOutput,
-                didApplyCleanup: acceptedOutput != rawText || deterministicResult.removedFillerCount > 0,
+                didApplyCleanup: acceptedOutput != rawText || deterministicResult.removedFillerCount > 0 || !deterministicResult.appliedVoiceCommands.isEmpty,
                 usedFallback: false,
                 removedFillerCount: deterministicResult.removedFillerCount,
-                didApplyContextualAI: true
+                didApplyContextualAI: true,
+                didScratch: deterministicResult.didScratch,
+                appliedVoiceCommands: deterministicResult.appliedVoiceCommands
             )
         } catch {
             return fallbackResult(rawText: rawText, deterministicResult: deterministicResult)
@@ -157,14 +177,16 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
             didApplyCleanup: deterministicResult.didApplyCleanup,
             usedFallback: true,
             removedFillerCount: deterministicResult.removedFillerCount,
-            didApplyContextualAI: false
+            didApplyContextualAI: false,
+            didScratch: deterministicResult.didScratch,
+            appliedVoiceCommands: deterministicResult.appliedVoiceCommands
         )
     }
 
     private func runWithTimeout(
+        seconds timeout: TimeInterval,
         _ operation: @escaping @Sendable () async throws -> String
     ) async throws -> String {
-        let timeout = timeoutSeconds
         guard timeout > 0 else {
             throw ContextualAIError.timedOut
         }
@@ -255,7 +277,15 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
 
     // MARK: - Prompt & Guardrails
 
-    static func shouldInvokeContextualAI(rawText: String, deterministicText: String) -> Bool {
+    static func shouldInvokeContextualAI(
+        rawText: String,
+        deterministicText: String,
+        vocabularyHints: [VocabularyEntry] = []
+    ) -> Bool {
+        if !vocabularyHints.isEmpty {
+            return true
+        }
+
         let words = deterministicText.split(whereSeparator: \.isWhitespace)
         if words.count >= 2 {
             return true
@@ -270,19 +300,39 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
         })
     }
 
-    static func buildPrompt(deterministicText: String, targetAppName: String?) -> String {
+    static func buildPrompt(
+        deterministicText: String,
+        targetAppName: String?,
+        vocabularyHints: [VocabularyEntry] = []
+    ) -> String {
+        var lines: [String] = []
         if let appName = targetAppName?.trimmingCharacters(in: .whitespacesAndNewlines),
            !appName.isEmpty {
-            return """
-            App vocabulary hint (do not add to text): \(appName)
-            Transcript:
-            \(deterministicText)
-            """
+            lines.append("App vocabulary hint (do not add to text): \(appName)")
         }
-        return """
-        Transcript:
-        \(deterministicText)
-        """
+
+        let uniqueHints = deduplicatedHintTerms(from: vocabularyHints)
+        if !uniqueHints.isEmpty {
+            lines.append("Vocab: \(uniqueHints.joined(separator: ", "))")
+        }
+
+        lines.append("Transcript:")
+        lines.append(deterministicText)
+        return lines.joined(separator: "\n")
+    }
+
+    private static func deduplicatedHintTerms(from entries: [VocabularyEntry]) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        for entry in entries where entry.isEnabled && entry.kind == .spelling {
+            let term = entry.replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty else { continue }
+            let key = term.lowercased()
+            if seen.insert(key).inserted {
+                result.append(term)
+            }
+        }
+        return result
     }
 
     static func validatedOutput(_ rawOutput: String, deterministicText: String) -> String? {
@@ -297,8 +347,12 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
         let labelPrefixes = [
             "here is the corrected",
             "here's the corrected",
+            "here is the updated",
+            "here's the updated",
             "corrected transcript:",
-            "transcript:"
+            "transcript:",
+            "output:",
+            "result:"
         ]
         for prefix in labelPrefixes {
             if lowerCandidate.hasPrefix(prefix), !lowerBase.hasPrefix(prefix) {
@@ -322,6 +376,18 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
             if hasWordPrefix(lowerCandidate, prefix: prefix), !hasWordPrefix(lowerBase, prefix: prefix) {
                 return nil
             }
+        }
+
+        // Guard against spontaneous multi-paragraph hallucinations/explanations.
+        let baseHasBlankLine = deterministicText.contains("\n\n")
+        if !baseHasBlankLine && candidate.contains("\n\n") {
+            return nil
+        }
+
+        let baseLineCount = deterministicText.split(separator: "\n", omittingEmptySubsequences: true).count
+        let candidateLineCount = candidate.split(separator: "\n", omittingEmptySubsequences: true).count
+        if (baseLineCount == 1 && candidateLineCount >= 2) || candidateLineCount > baseLineCount + 1 {
+            return nil
         }
 
         let baseCount = deterministicText.count

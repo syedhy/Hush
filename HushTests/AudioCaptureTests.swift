@@ -2,6 +2,7 @@ import Accelerate
 import AVFoundation
 import CoreAudio
 import os
+import Speech
 import XCTest
 @testable import Hush
 
@@ -829,6 +830,150 @@ final class AudioCaptureTests: XCTestCase {
         realService.playListeningStarted()
         realService.playFinished()
         realService.playCopied()
+    }
+
+    func testWakeWordMatchesDefaultAndCustomPhrasesAndRejectsFalsePositives() {
+        // Default "Hey Hush" phrase and tight ASR variants.
+        XCTAssertTrue(WakeWordService.matchesWakePhrase(transcript: "Hey Hush", wakePhrase: "Hey Hush"))
+        XCTAssertTrue(WakeWordService.matchesWakePhrase(transcript: "hey, hush!", wakePhrase: "Hey Hush"))
+        XCTAssertTrue(WakeWordService.matchesWakePhrase(transcript: "Um... HEY HUSH please start", wakePhrase: "Hey Hush"))
+        XCTAssertTrue(WakeWordService.matchesWakePhrase(transcript: "Hay hush.", wakePhrase: "Hey Hush"))
+        XCTAssertTrue(WakeWordService.matchesWakePhrase(transcript: "Hi hush!", wakePhrase: "Hey Hush"))
+        XCTAssertTrue(WakeWordService.matchesWakePhrase(transcript: "hey hus", wakePhrase: "Hey Hush"))
+
+        // Custom wake phrase matching (case/punctuation-insensitive word boundary).
+        XCTAssertTrue(WakeWordService.matchesWakePhrase(transcript: "Hey, Nova!", wakePhrase: "Hey Nova"))
+        XCTAssertTrue(WakeWordService.matchesWakePhrase(transcript: "ok HEY NOVA open notes", wakePhrase: "Hey Nova"))
+
+        // False-positive rejections.
+        XCTAssertFalse(WakeWordService.matchesWakePhrase(transcript: "I'm rushing", wakePhrase: "Hey Hush"))
+        XCTAssertFalse(WakeWordService.matchesWakePhrase(transcript: "say hushpuppy", wakePhrase: "Hey Hush"))
+        XCTAssertFalse(WakeWordService.matchesWakePhrase(transcript: "hey harsh", wakePhrase: "Hey Hush"))
+        XCTAssertFalse(WakeWordService.matchesWakePhrase(transcript: "a hush fell over the room", wakePhrase: "Hey Hush"))
+        XCTAssertFalse(WakeWordService.matchesWakePhrase(transcript: "hey", wakePhrase: "Hey Hush"))
+        XCTAssertFalse(WakeWordService.matchesWakePhrase(transcript: "hush", wakePhrase: "Hey Hush"))
+        XCTAssertFalse(WakeWordService.matchesWakePhrase(transcript: "hey novation", wakePhrase: "Hey Nova"))
+        XCTAssertFalse(WakeWordService.matchesWakePhrase(transcript: "hey hush", wakePhrase: "Hey Nova"))
+        XCTAssertFalse(WakeWordService.matchesWakePhrase(transcript: "hey hush", wakePhrase: "   "))
+    }
+
+    func testWakeWordServiceDefaultsDisabledAndPersistsInUserDefaults() throws {
+        let defaultService = WakeWordService()
+        XCTAssertFalse(defaultService.isEnabled)
+        XCTAssertEqual(defaultService.wakePhrase, "Hey Hush")
+        XCTAssertEqual(defaultService.state, .disabled)
+        XCTAssertFalse(defaultService.isListening)
+
+        let suiteName = "com.hyder.HushTests.wakeWord.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let writer = WakeWordService(userDefaults: defaults)
+        XCTAssertFalse(writer.isEnabled)
+        XCTAssertEqual(writer.wakePhrase, "Hey Hush")
+
+        writer.isEnabled = true
+        writer.wakePhrase = "  Hey Nova  "
+        XCTAssertEqual(writer.wakePhrase, "Hey Nova")
+
+        let reader = WakeWordService(userDefaults: defaults)
+        XCTAssertTrue(reader.isEnabled)
+        XCTAssertEqual(reader.wakePhrase, "Hey Nova")
+        XCTAssertEqual(reader.state, .stopped)
+
+        reader.wakePhrase = "   "
+        XCTAssertEqual(reader.wakePhrase, "Hey Hush")
+        XCTAssertEqual(defaults.string(forKey: WakeWordService.wakePhraseDefaultsKey), "Hey Hush")
+    }
+
+    func testWakeWordRefusesStartWhenOnDeviceRecognitionUnavailable() async {
+        let startCount = OSAllocatedUnfairLock(initialState: 0)
+        let service = WakeWordService(
+            speechAuthorizationStatusProvider: { SFSpeechRecognizerAuthorizationStatus.authorized },
+            microphoneAuthorizationStatusProvider: { AVAuthorizationStatus.authorized },
+            onDeviceAvailabilityChecker: { false },
+            pipelineStarter: { _, _, _, _, _ in
+                startCount.withLock { $0 += 1 }
+                return WakeWordPipelineHandle(observedObject: nil, onStop: {})
+            }
+        )
+
+        let started = await service.requestAuthorizationAndStart()
+        XCTAssertFalse(started)
+        XCTAssertFalse(service.isEnabled)
+        XCTAssertFalse(service.isListening)
+        XCTAssertEqual(startCount.withLock { $0 }, 0)
+        XCTAssertNotNil(service.statusError)
+    }
+
+    func testWakeWordBluetoothProtectionPauseResumeAndCooldown() {
+        let nowBox = OSAllocatedUnfairLock<TimeInterval>(initialState: 100.0)
+        let startedDeviceIDs = OSAllocatedUnfairLock<[AudioDeviceID?]>(initialState: [])
+        let stopCount = OSAllocatedUnfairLock(initialState: 0)
+        let burstCancelCount = OSAllocatedUnfairLock(initialState: 0)
+        var triggerCount = 0
+
+        let service = WakeWordService(
+            speechAuthorizationStatusProvider: { SFSpeechRecognizerAuthorizationStatus.authorized },
+            microphoneAuthorizationStatusProvider: { AVAuthorizationStatus.authorized },
+            onDeviceAvailabilityChecker: { true },
+            isBluetoothConnectedProvider: { true },
+            builtInMicIDProvider: { 42 },
+            pipelineStarter: { deviceID, _, _, _, _ in
+                startedDeviceIDs.withLock { $0.append(deviceID) }
+                return WakeWordPipelineHandle(
+                    observedObject: nil,
+                    onCancelActiveBurst: { burstCancelCount.withLock { $0 += 1 } },
+                    onStop: { stopCount.withLock { $0 += 1 } }
+                )
+            },
+            clock: { nowBox.withLock { $0 } },
+            cooldownSeconds: 1.8
+        )
+        service.onWakePhraseDetected = { triggerCount += 1 }
+        service.isEnabled = true
+        service.start()
+
+        // Bluetooth connected -> pinned to built-in mic ID 42.
+        XCTAssertTrue(service.isListening)
+        XCTAssertTrue(service.usingBuiltInMicForBluetoothProtection)
+        XCTAssertEqual(startedDeviceIDs.withLock { $0 }, [42])
+
+        // First trigger succeeds and cancels active burst.
+        XCTAssertTrue(service.processRecognizedTranscript("Hey Hush"))
+        XCTAssertEqual(triggerCount, 1)
+        XCTAssertEqual(burstCancelCount.withLock { $0 }, 1)
+
+        // Second match inside 1.8s cooldown is ignored.
+        nowBox.withLock { $0 = 101.0 }
+        XCTAssertFalse(service.processRecognizedTranscript("Hey Hush"))
+        XCTAssertEqual(triggerCount, 1)
+
+        // After cooldown expires, next match triggers.
+        nowBox.withLock { $0 = 102.0 }
+        XCTAssertTrue(service.processRecognizedTranscript("Hey, Hush!"))
+        XCTAssertEqual(triggerCount, 2)
+
+        // Pause releases pipeline and ignores transcripts.
+        service.pauseForDictation()
+        XCTAssertTrue(service.isPausedForDictation)
+        XCTAssertEqual(service.state, .pausedForDictation)
+        XCTAssertEqual(stopCount.withLock { $0 }, 1)
+        nowBox.withLock { $0 = 110.0 }
+        XCTAssertFalse(service.processRecognizedTranscript("Hey Hush"))
+        XCTAssertEqual(triggerCount, 2)
+
+        // Resume restarts pipeline with Bluetooth protection disabled if user opts out.
+        service.preferBuiltInMicWhenBluetoothConnected = false
+        service.resumeAfterDictation()
+        XCTAssertFalse(service.isPausedForDictation)
+        XCTAssertTrue(service.isListening)
+        XCTAssertFalse(service.usingBuiltInMicForBluetoothProtection)
+        XCTAssertEqual(startedDeviceIDs.withLock { $0 }, [42, nil])
+
+        service.stop()
+        XCTAssertEqual(stopCount.withLock { $0 }, 2)
+        XCTAssertFalse(service.isListening)
     }
 }
 

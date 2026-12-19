@@ -120,12 +120,17 @@ public protocol SpeechEngine: Sendable {
     var modelInfo: SpeechModelInfo { get }
 
     func loadModels(asrDirectory: URL, vadModelDirectory: URL) async throws
+    func loadModels(asrDirectory: URL, vadModelDirectory: URL, modelID: String) async throws
     func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionResult
     func transcribePartial(_ request: TranscriptionRequest) async throws -> TranscriptionResult
     func unload() async
 }
 
 public extension SpeechEngine {
+    func loadModels(asrDirectory: URL, vadModelDirectory: URL, modelID: String) async throws {
+        try await loadModels(asrDirectory: asrDirectory, vadModelDirectory: vadModelDirectory)
+    }
+
     func transcribePartial(_ request: TranscriptionRequest) async throws -> TranscriptionResult {
         try await transcribe(request)
     }

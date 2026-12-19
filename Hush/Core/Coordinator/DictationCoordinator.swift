@@ -100,10 +100,18 @@ final class DictationCoordinator: AppResource {
     private static let minimumPartialDeltaSamples: Int = 3_200
     private static let instantFinishMaxTailSamples: Int = 5_600 // < 0.35 s at 16 kHz
     private static let instantFinishMaxTailRMS: Float = 0.002
+    private static let clearingVoiceCommands: Set<VoiceCommand> = [
+        .scratchThat
+    ]
 
     private(set) var state: DictationState = .idle
     private(set) var sessionGeneration: UInt64 = 0
     private(set) var lastDictation: LastDictationRecord?
+
+    /// Returns `true` whenever a dictation turn is arming, listening, stopping, processing, or inserting.
+    var isBusy: Bool {
+        state != .idle || isStoppingCapture
+    }
 
     @ObservationIgnored
     private let hotkeyService: any HotkeyControlling
@@ -123,6 +131,12 @@ final class DictationCoordinator: AppResource {
     private let hudController: any HUDControlling
     @ObservationIgnored
     private let soundFeedback: any SoundFeedbackProviding
+    @ObservationIgnored
+    private let mediaPlaybackService: (any MediaPlaybackControlling)?
+    @ObservationIgnored
+    private let wakeWordService: (any WakeWordListening)?
+    @ObservationIgnored
+    private let wakeWordPhraseProvider: (@MainActor () -> String)?
 
     @ObservationIgnored
     private let liveStreamingInterval: Duration
@@ -130,6 +144,10 @@ final class DictationCoordinator: AppResource {
     private let isSoundEffectsEnabled: @MainActor () -> Bool
     @ObservationIgnored
     private let textProcessingOptionsProvider: @MainActor () -> TextProcessingOptions
+    @ObservationIgnored
+    private let vocabularyEntriesProvider: (@MainActor () -> [VocabularyEntry])?
+    @ObservationIgnored
+    private let voiceCommandsEnabledProvider: (@MainActor () -> Bool)?
     @ObservationIgnored
     private let onSpeechEngineStateChange: (@MainActor (SpeechEngineState) -> Void)?
     @ObservationIgnored
@@ -152,6 +170,10 @@ final class DictationCoordinator: AppResource {
     @ObservationIgnored
     private var activeTargetApp: TargetAppSnapshot?
     @ObservationIgnored
+    private var activeTargetElement: TargetElementSnapshot?
+    @ObservationIgnored
+    private var didRequestMediaPause: Bool = false
+    @ObservationIgnored
     private var isStoppingCapture: Bool = false
     @ObservationIgnored
     private var liveTypingSupported: Bool = false
@@ -165,6 +187,14 @@ final class DictationCoordinator: AppResource {
     private var isPartialTranscriptionInFlight: Bool = false
     @ObservationIgnored
     private var didPlayStartSound: Bool = false
+    @ObservationIgnored
+    private var didUserManuallyEditDuringSession: Bool = false
+    @ObservationIgnored
+    private var protectedRawPrefix: String = ""
+    @ObservationIgnored
+    private var protectedSampleCount: Int = 0
+    @ObservationIgnored
+    private var manualEditGeneration: UInt64 = 0
 
     private enum DeliveryMode {
         case pasteAtCursor
@@ -181,12 +211,17 @@ final class DictationCoordinator: AppResource {
         modelManager: any ModelAvailabilityProviding,
         hudController: any HUDControlling,
         soundFeedback: (any SoundFeedbackProviding)? = nil,
+        mediaPlaybackService: (any MediaPlaybackControlling)? = nil,
         isSoundEffectsEnabled: @escaping @MainActor () -> Bool = { true },
         liveStreamingInterval: Duration = DictationCoordinator.defaultLiveStreamingInterval,
         textProcessingOptions: @escaping @MainActor () -> TextProcessingOptions = { .default },
+        vocabularyEntries: (@MainActor () -> [VocabularyEntry])? = nil,
+        voiceCommandsEnabled: (@MainActor () -> Bool)? = nil,
         onSpeechEngineStateChange: (@MainActor (SpeechEngineState) -> Void)? = nil,
         onRecordCompleted: (@MainActor (LastDictationRecord) -> Void)? = nil,
-        onCopyRecoveryText: (@MainActor (String) -> Void)? = nil
+        onCopyRecoveryText: (@MainActor (String) -> Void)? = nil,
+        wakeWordService: (any WakeWordListening)? = nil,
+        wakeWordPhrase: (@MainActor () -> String)? = nil
     ) {
         self.hotkeyService = hotkeyService
         self.audioCaptureService = audioCaptureService
@@ -197,9 +232,14 @@ final class DictationCoordinator: AppResource {
         self.modelManager = modelManager
         self.hudController = hudController
         self.soundFeedback = soundFeedback ?? SoundFeedbackService()
+        self.mediaPlaybackService = mediaPlaybackService
+        self.wakeWordService = wakeWordService
+        self.wakeWordPhraseProvider = wakeWordPhrase
         self.isSoundEffectsEnabled = isSoundEffectsEnabled
         self.liveStreamingInterval = liveStreamingInterval
         self.textProcessingOptionsProvider = textProcessingOptions
+        self.vocabularyEntriesProvider = vocabularyEntries
+        self.voiceCommandsEnabledProvider = voiceCommandsEnabled
         self.onSpeechEngineStateChange = onSpeechEngineStateChange
         self.onRecordCompleted = onRecordCompleted
         self.onCopyRecoveryText = onCopyRecoveryText
@@ -267,6 +307,7 @@ final class DictationCoordinator: AppResource {
     func cancelActiveDictation() {
         guard state != .idle else {
             hotkeyService.isDictationActive = false
+            releaseSessionTargetAndMedia()
             resetLiveStreamingState()
             return
         }
@@ -282,7 +323,7 @@ final class DictationCoordinator: AppResource {
         liveStreamingTask = nil
         processingTask?.cancel()
         processingTask = nil
-        activeTargetApp = nil
+        releaseSessionTargetAndMedia()
         resetLiveStreamingState()
 
         audioCaptureService.cancelRecording()
@@ -313,7 +354,7 @@ final class DictationCoordinator: AppResource {
         processingTask = nil
         modelLoadTask?.cancel()
         modelLoadTask = nil
-        activeTargetApp = nil
+        releaseSessionTargetAndMedia()
         resetLiveStreamingState()
 
         audioCaptureService.cancelRecording()
@@ -323,7 +364,29 @@ final class DictationCoordinator: AppResource {
 
     // MARK: - Private Flow
 
+    /// Locks the user's manual keyboard edit state so Hush only transcribes and appends
+    /// new speech spoken after the edit without erasing or rewriting existing text.
+    func handleManualKeyboardEdit() {
+        guard case .listening = state, !isStoppingCapture else {
+            return
+        }
+        manualEditGeneration &+= 1
+        let currentSampleCount = audioCaptureService.snapshotSamples().count
+        if !lastPartialRawText.isEmpty {
+            protectedRawPrefix = lastPartialRawText
+        }
+        protectedSampleCount = max(protectedSampleCount, currentSampleCount)
+        lastPartialSampleCount = protectedSampleCount
+        lastPartialRawText = ""
+        committedCursorText = ""
+        didUserManuallyEditDuringSession = true
+        hudController.viewModel.liveTranscriptPreview = ""
+    }
+
     private func wireHUDCallbacks() {
+        hotkeyService.onManualKeyboardEdit = { [weak self] in
+            self?.handleManualKeyboardEdit()
+        }
         hudController.viewModel.onStopAndPaste = { [weak self] in
             self?.stopAndPasteFromUI()
         }
@@ -384,14 +447,16 @@ final class DictationCoordinator: AppResource {
     }
 
     private func startDictation() {
-        // Capture target application context first before any UI or async changes.
-        let capturedTarget = textInsertionService.captureTargetApp()
+        // Capture and lock the target Accessibility element before any UI or async changes.
+        let capturedElement = textInsertionService.captureTargetElement()
+        let capturedTarget = capturedElement?.app
 
         permissionsService.refreshAllStatuses()
         guard permissionsService.isMicrophoneAuthorized else {
+            textInsertionService.clearLockedTarget()
             presentNoticeAndReturnToIdle(
                 title: "Microphone Access Needed",
-                detail: "Grant Microphone access in System Settings or Overview to dictate.",
+                detail: "Grant Microphone access in System Settings or Home to dictate.",
                 style: .warning,
                 recoverableText: nil
             )
@@ -399,6 +464,7 @@ final class DictationCoordinator: AppResource {
         }
 
         guard let directories = verifiedModelDirectories() else {
+            textInsertionService.clearLockedTarget()
             switch modelManager.state {
             case .downloading, .verifying:
                 presentNoticeAndReturnToIdle(
@@ -410,7 +476,7 @@ final class DictationCoordinator: AppResource {
             default:
                 presentNoticeAndReturnToIdle(
                     title: "Speech Model Required",
-                    detail: "Download the local speech model in Overview or Diagnostics first.",
+                    detail: "Download a local speech model in Audio & Models first.",
                     style: .warning,
                     recoverableText: nil
                 )
@@ -421,11 +487,17 @@ final class DictationCoordinator: AppResource {
         sessionGeneration &+= 1
         let generation = sessionGeneration
         isStoppingCapture = false
+        activeTargetElement = capturedElement
         activeTargetApp = capturedTarget
         resetLiveStreamingState()
         state = .arming
+        hotkeyService.activeTargetPID = capturedTarget?.processIdentifier
         hotkeyService.isDictationActive = true
+        wakeWordService?.pauseForDictation()
         hudController.showArming()
+
+        // Pause playing media asynchronously without blocking microphone capture startup.
+        pauseMediaWithoutBlocking()
 
         // Warm/load the speech engine asynchronously while audio capture arms so the start of speech is not clipped.
         startModelLoadIfNeeded(
@@ -452,7 +524,7 @@ final class DictationCoordinator: AppResource {
                 self.sessionGeneration &+= 1
                 self.isStoppingCapture = false
                 self.hotkeyService.isDictationActive = false
-                self.activeTargetApp = nil
+                self.releaseSessionTargetAndMedia()
                 self.resetLiveStreamingState()
                 self.presentNoticeAndReturnToIdle(
                     title: "Microphone Unavailable",
@@ -537,7 +609,6 @@ final class DictationCoordinator: AppResource {
         }
 
         let targetApp = activeTargetApp
-        activeTargetApp = nil
 
         let finalizedAudio: FinalizedAudio?
         var captureError: Error?
@@ -559,13 +630,32 @@ final class DictationCoordinator: AppResource {
         let typedSoFar = committedCursorText
         let lastRawSoFar = lastPartialRawText
         let partialSampleCount = lastPartialSampleCount
+        let manuallyEdited = didUserManuallyEditDuringSession
+        let protectedOffset = protectedSampleCount
         committedCursorText = ""
 
+        if deliveryMode == .pasteAtCursor && manuallyEdited && !hasNewSpeechAfterManualEdit(in: finalizedAudio) {
+            sessionGeneration &+= 1
+            isStoppingCapture = false
+            hotkeyService.isDictationActive = false
+            releaseSessionTargetAndMedia()
+            resetLiveStreamingState()
+            hudController.hideImmediately()
+            state = .idle
+            return
+        }
+
         if deliveryMode == .copyOnly && !typedSoFar.isEmpty {
-            await textInsertionService.eraseTypedCharacters(
-                count: typedSoFar.count,
+            let intact = await textInsertionService.verifyCommittedSpanIntact(
+                typedSoFar,
                 expectedTarget: targetApp
             )
+            if intact != false {
+                await textInsertionService.eraseTypedCharacters(
+                    count: typedSoFar.count,
+                    expectedTarget: targetApp
+                )
+            }
             guard !Task.isCancelled, sessionGeneration == generation else {
                 isStoppingCapture = false
                 return
@@ -576,6 +666,7 @@ final class DictationCoordinator: AppResource {
             if deliveryMode == .copyOnly && !typedSoFar.isEmpty {
                 isStoppingCapture = false
                 hotkeyService.isDictationActive = false
+                releaseSessionTargetAndMedia()
                 finishCopyOnlyFallback(typedSoFar: typedSoFar)
                 return
             }
@@ -586,6 +677,7 @@ final class DictationCoordinator: AppResource {
             sessionGeneration &+= 1
             isStoppingCapture = false
             hotkeyService.isDictationActive = false
+            releaseSessionTargetAndMedia()
             if deliveryMode == .copyOnly {
                 resetLiveStreamingState()
                 hudController.hideImmediately()
@@ -605,12 +697,14 @@ final class DictationCoordinator: AppResource {
             if deliveryMode == .copyOnly && !typedSoFar.isEmpty {
                 isStoppingCapture = false
                 hotkeyService.isDictationActive = false
+                releaseSessionTargetAndMedia()
                 finishCopyOnlyFallback(typedSoFar: typedSoFar)
                 return
             }
             sessionGeneration &+= 1
             isStoppingCapture = false
             hotkeyService.isDictationActive = false
+            releaseSessionTargetAndMedia()
             if deliveryMode == .copyOnly {
                 resetLiveStreamingState()
                 hudController.hideImmediately()
@@ -647,8 +741,23 @@ final class DictationCoordinator: AppResource {
             expectedTarget: targetApp,
             typedSoFar: typedSoFar,
             generation: generation,
-            deliveryMode: deliveryMode
+            deliveryMode: deliveryMode,
+            didManuallyEdit: manuallyEdited,
+            protectedOffset: protectedOffset
         )
+    }
+
+    private func hasNewSpeechAfterManualEdit(in finalizedAudio: FinalizedAudio?) -> Bool {
+        guard didUserManuallyEditDuringSession else { return true }
+        guard let finalizedAudio else { return false }
+        let startIndex = min(protectedSampleCount, finalizedAudio.samples.count)
+        let tailCount = finalizedAudio.samples.count - startIndex
+        guard tailCount >= AudioCaptureService.minimumSampleCount else {
+            return false
+        }
+        let tailSlice = Array(finalizedAudio.samples[startIndex...])
+        let tailRMS = vDSP.rootMeanSquare(tailSlice)
+        return tailRMS.isFinite && tailRMS >= Self.instantFinishMaxTailRMS
     }
 
     private func canUseInstantFinish(
@@ -681,19 +790,98 @@ final class DictationCoordinator: AppResource {
             ? typedSoFar
             : lastPartialRawText
 
-        var deterministicFinishOptions = textProcessingOptionsProvider()
-        deterministicFinishOptions.isPartial = false
-        deterministicFinishOptions.useContextualAI = false
-        if deterministicFinishOptions.targetAppName == nil {
-            deterministicFinishOptions.targetAppName = expectedTarget?.localizedName
+        let stopCheck = VoiceCommandProcessor.stripTrailingStopPhrase(
+            from: sourceRawOrTyped,
+            wakePhrase: wakeWordPhraseProvider?() ?? WakeWordService.defaultWakePhrase
+        )
+
+        if stopCheck.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            hotkeyService.isDictationActive = false
+            if liveTypingSupported && !typedSoFar.isEmpty {
+                let intact = await textInsertionService.verifyCommittedSpanIntact(
+                    typedSoFar,
+                    expectedTarget: expectedTarget
+                )
+                if intact != false {
+                    _ = await textInsertionService.applyIncrementalDelta(
+                        eraseCount: typedSoFar.count,
+                        insertText: "",
+                        expectedTarget: expectedTarget
+                    )
+                }
+            }
+            guard !Task.isCancelled, sessionGeneration == generation else { return }
+            releaseSessionTargetAndMedia()
+            resetLiveStreamingState()
+            hudController.hideImmediately()
+            state = .idle
+            return
         }
 
+        let deterministicFinishOptions = resolvedTextProcessingOptions(
+            isPartial: false,
+            useContextualAI: false,
+            targetAppName: expectedTarget?.localizedName
+        )
+
         let processed = textProcessingEngine.processWithFallback(
-            sourceRawOrTyped,
+            stopCheck.text,
             options: deterministicFinishOptions
         )
 
         hotkeyService.isDictationActive = false
+        if let noticeTitle = emptyCommandNoticeTitle(for: processed) {
+            if liveTypingSupported && !typedSoFar.isEmpty {
+                let intact = await textInsertionService.verifyCommittedSpanIntact(
+                    typedSoFar,
+                    expectedTarget: expectedTarget
+                )
+                if intact != false {
+                    _ = await textInsertionService.applyIncrementalDelta(
+                        eraseCount: typedSoFar.count,
+                        insertText: "",
+                        expectedTarget: expectedTarget
+                    )
+                }
+            }
+            guard !Task.isCancelled, sessionGeneration == generation else { return }
+            releaseSessionTargetAndMedia()
+            let record = LastDictationRecord(
+                rawText: sourceRawOrTyped,
+                finalText: "",
+                didApplyCleanup: processed.didApplyCleanup,
+                usedFallback: processed.usedFallback,
+                didApplyContextualAI: processed.didApplyContextualAI,
+                outcome: .pasted,
+                timestamp: Date()
+            )
+            lastDictation = record
+            onRecordCompleted?(record)
+            presentNoticeAndReturnToIdle(
+                title: noticeTitle,
+                detail: nil,
+                style: .info,
+                recoverableText: nil,
+                autoHideAfter: 1.5
+            )
+            return
+        }
+
+        if liveTypingSupported && !typedSoFar.isEmpty {
+            let intact = await textInsertionService.verifyCommittedSpanIntact(
+                typedSoFar,
+                expectedTarget: expectedTarget
+            )
+            guard !Task.isCancelled, sessionGeneration == generation else { return }
+            if intact == false {
+                releaseSessionTargetAndMedia()
+                resetLiveStreamingState()
+                hudController.hideImmediately()
+                state = .idle
+                return
+            }
+        }
+
         state = .inserting
 
         let outcome = await deliverFinalPaste(
@@ -703,9 +891,16 @@ final class DictationCoordinator: AppResource {
         )
 
         guard !Task.isCancelled, sessionGeneration == generation else { return }
+        switch outcome {
+        case .pasted, .copiedToClipboard:
+            deliverToClipboard(processed.processedText)
+        case .failed:
+            break
+        }
+        releaseSessionTargetAndMedia()
 
         let record = LastDictationRecord(
-            rawText: processed.rawText,
+            rawText: sourceRawOrTyped,
             finalText: processed.processedText,
             didApplyCleanup: processed.didApplyCleanup,
             usedFallback: processed.usedFallback,
@@ -730,7 +925,7 @@ final class DictationCoordinator: AppResource {
         sessionGeneration &+= 1
         isStoppingCapture = false
         hotkeyService.isDictationActive = false
-        activeTargetApp = nil
+        releaseSessionTargetAndMedia()
 
         if deliveryMode == .copyOnly {
             switch captureError {
@@ -775,7 +970,9 @@ final class DictationCoordinator: AppResource {
         expectedTarget: TargetAppSnapshot?,
         typedSoFar: String,
         generation: UInt64,
-        deliveryMode: DeliveryMode
+        deliveryMode: DeliveryMode,
+        didManuallyEdit: Bool = false,
+        protectedOffset: Int = 0
     ) async {
         do {
             if let loadTask = modelLoadTask {
@@ -785,9 +982,25 @@ final class DictationCoordinator: AppResource {
             try Task.checkCancellation()
             guard sessionGeneration == generation else { return }
 
+            let samplesToTranscribe: [Float]
+            if didManuallyEdit {
+                let startIndex = min(protectedOffset, audio.samples.count)
+                samplesToTranscribe = Array(audio.samples[startIndex...])
+                guard samplesToTranscribe.count >= AudioCaptureService.minimumSampleCount else {
+                    hotkeyService.isDictationActive = false
+                    releaseSessionTargetAndMedia()
+                    resetLiveStreamingState()
+                    hudController.hideImmediately()
+                    state = .idle
+                    return
+                }
+            } else {
+                samplesToTranscribe = audio.samples
+            }
+
             onSpeechEngineStateChange?(.transcribing)
             let request = TranscriptionRequest(
-                samples: audio.samples,
+                samples: samplesToTranscribe,
                 sampleRate: audio.sampleRate
             )
             let transcription = try await speechEngine.transcribe(request)
@@ -801,6 +1014,7 @@ final class DictationCoordinator: AppResource {
             guard transcription.speechDetected, !trimmedRaw.isEmpty else {
                 hotkeyService.isDictationActive = false
                 if deliveryMode == .copyOnly {
+                    releaseSessionTargetAndMedia()
                     if !typedSoFar.isEmpty {
                         finishCopyOnlyFallback(typedSoFar: typedSoFar)
                     } else {
@@ -808,13 +1022,25 @@ final class DictationCoordinator: AppResource {
                         hudController.hideImmediately()
                         state = .idle
                     }
+                } else if didManuallyEdit && typedSoFar.isEmpty {
+                    releaseSessionTargetAndMedia()
+                    resetLiveStreamingState()
+                    hudController.hideImmediately()
+                    state = .idle
                 } else {
                     if !typedSoFar.isEmpty {
-                        await textInsertionService.eraseTypedCharacters(
-                            count: typedSoFar.count,
+                        let intact = await textInsertionService.verifyCommittedSpanIntact(
+                            typedSoFar,
                             expectedTarget: expectedTarget
                         )
+                        if intact != false {
+                            await textInsertionService.eraseTypedCharacters(
+                                count: typedSoFar.count,
+                                expectedTarget: expectedTarget
+                            )
+                        }
                     }
+                    releaseSessionTargetAndMedia()
                     presentNoticeAndReturnToIdle(
                         title: "No speech detected",
                         detail: nil,
@@ -825,12 +1051,43 @@ final class DictationCoordinator: AppResource {
                 return
             }
 
-            var options = textProcessingOptionsProvider()
-            options.isPartial = false
-            if options.targetAppName == nil {
-                options.targetAppName = expectedTarget?.localizedName
+            let stopCheck = VoiceCommandProcessor.stripTrailingStopPhrase(
+                from: transcription.text,
+                wakePhrase: wakeWordPhraseProvider?() ?? WakeWordService.defaultWakePhrase
+            )
+            let textToProcess = stopCheck.text
+            if textToProcess.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                hotkeyService.isDictationActive = false
+                if deliveryMode == .copyOnly && !typedSoFar.isEmpty {
+                    releaseSessionTargetAndMedia()
+                    finishCopyOnlyFallback(typedSoFar: typedSoFar)
+                    return
+                }
+                if deliveryMode == .pasteAtCursor && !typedSoFar.isEmpty {
+                    let intact = await textInsertionService.verifyCommittedSpanIntact(
+                        typedSoFar,
+                        expectedTarget: expectedTarget
+                    )
+                    if intact != false {
+                        await textInsertionService.eraseTypedCharacters(
+                            count: typedSoFar.count,
+                            expectedTarget: expectedTarget
+                        )
+                    }
+                }
+                releaseSessionTargetAndMedia()
+                resetLiveStreamingState()
+                hudController.hideImmediately()
+                state = .idle
+                return
             }
-            let processed = await textProcessingEngine.processAsync(transcription.text, options: options)
+
+            let options = resolvedTextProcessingOptions(
+                isPartial: false,
+                useContextualAI: nil,
+                targetAppName: expectedTarget?.localizedName
+            )
+            let processed = await textProcessingEngine.processAsync(textToProcess, options: options)
 
             try Task.checkCancellation()
             guard sessionGeneration == generation else { return }
@@ -838,8 +1095,60 @@ final class DictationCoordinator: AppResource {
             // Processing succeeded; Esc should no longer be captured once delivery begins.
             hotkeyService.isDictationActive = false
 
+            if let noticeTitle = emptyCommandNoticeTitle(for: processed) {
+                if deliveryMode == .pasteAtCursor && liveTypingSupported && !typedSoFar.isEmpty {
+                    let intact = await textInsertionService.verifyCommittedSpanIntact(
+                        typedSoFar,
+                        expectedTarget: expectedTarget
+                    )
+                    if intact != false {
+                        _ = await textInsertionService.applyIncrementalDelta(
+                            eraseCount: typedSoFar.count,
+                            insertText: "",
+                            expectedTarget: expectedTarget
+                        )
+                    }
+                }
+                guard !Task.isCancelled, sessionGeneration == generation else { return }
+                releaseSessionTargetAndMedia()
+                let record = LastDictationRecord(
+                    rawText: transcription.text,
+                    finalText: "",
+                    didApplyCleanup: processed.didApplyCleanup,
+                    usedFallback: processed.usedFallback,
+                    didApplyContextualAI: processed.didApplyContextualAI,
+                    outcome: .pasted,
+                    timestamp: Date()
+                )
+                lastDictation = record
+                onRecordCompleted?(record)
+                presentNoticeAndReturnToIdle(
+                    title: noticeTitle,
+                    detail: nil,
+                    style: .info,
+                    recoverableText: nil,
+                    autoHideAfter: 1.5
+                )
+                return
+            }
+
             switch deliveryMode {
             case .pasteAtCursor:
+                if liveTypingSupported && !typedSoFar.isEmpty {
+                    let intact = await textInsertionService.verifyCommittedSpanIntact(
+                        typedSoFar,
+                        expectedTarget: expectedTarget
+                    )
+                    guard !Task.isCancelled, sessionGeneration == generation else { return }
+                    if intact == false {
+                        releaseSessionTargetAndMedia()
+                        resetLiveStreamingState()
+                        hudController.hideImmediately()
+                        state = .idle
+                        return
+                    }
+                }
+
                 state = .inserting
 
                 let outcome = await deliverFinalPaste(
@@ -849,9 +1158,16 @@ final class DictationCoordinator: AppResource {
                 )
 
                 guard !Task.isCancelled, sessionGeneration == generation else { return }
+                switch outcome {
+                case .pasted, .copiedToClipboard:
+                    deliverToClipboard(processed.processedText)
+                case .failed:
+                    break
+                }
+                releaseSessionTargetAndMedia()
 
                 let record = LastDictationRecord(
-                    rawText: processed.rawText,
+                    rawText: transcription.text,
                     finalText: processed.processedText,
                     didApplyCleanup: processed.didApplyCleanup,
                     usedFallback: processed.usedFallback,
@@ -865,6 +1181,7 @@ final class DictationCoordinator: AppResource {
                 presentInsertionOutcome(outcome, recoverableText: processed.processedText)
 
             case .copyOnly:
+                releaseSessionTargetAndMedia()
                 finishCopyOnly(processed: processed, hadTypedText: !typedSoFar.isEmpty)
             }
         } catch is CancellationError {
@@ -875,6 +1192,7 @@ final class DictationCoordinator: AppResource {
 
             guard !Task.isCancelled, sessionGeneration == generation else { return }
             hotkeyService.isDictationActive = false
+            releaseSessionTargetAndMedia()
             if deliveryMode == .copyOnly && !typedSoFar.isEmpty {
                 finishCopyOnlyFallback(typedSoFar: typedSoFar)
                 return
@@ -894,7 +1212,7 @@ final class DictationCoordinator: AppResource {
         expectedTarget: TargetAppSnapshot?
     ) async -> TextInsertionOutcome {
         guard liveTypingSupported else {
-            return await textInsertionService.insert(finalText, expectedTarget: expectedTarget)
+            return await textInsertionService.insert(finalText, expectedTarget: expectedTarget, persistClipboard: true)
         }
 
         let delta = Self.computeIncrementalDelta(from: typedSoFar, to: finalText)
@@ -912,10 +1230,9 @@ final class DictationCoordinator: AppResource {
         }
 
         if typedSoFar.isEmpty {
-            return await textInsertionService.insert(finalText, expectedTarget: expectedTarget)
+            return await textInsertionService.insert(finalText, expectedTarget: expectedTarget, persistClipboard: true)
         }
 
-        deliverToClipboard(finalText)
         return .copiedToClipboard(.pasteEventFailed)
     }
 
@@ -957,13 +1274,24 @@ final class DictationCoordinator: AppResource {
     }
 
     private func deliverToClipboard(_ text: String) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if let onCopyRecoveryText {
             onCopyRecoveryText(text)
-        } else {
+        } else if !textInsertionService.copyTextPermanently(text) {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.setString(text, forType: .string)
         }
+    }
+
+    private func emptyCommandNoticeTitle(for processed: TextProcessingResult) -> String? {
+        guard processed.processedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        if processed.didScratch || processed.appliedVoiceCommands.contains(where: { Self.clearingVoiceCommands.contains($0) }) {
+            return "Scratched"
+        }
+        return nil
     }
 
     private func startModelLoadIfNeeded(
@@ -1001,9 +1329,11 @@ final class DictationCoordinator: AppResource {
 
             self.onSpeechEngineStateChange?(.loading)
             do {
+                let modelID = FluidAudioSpeechEngine.inferModelID(from: asrDirectory)
                 try await self.speechEngine.loadModels(
                     asrDirectory: asrDirectory,
-                    vadModelDirectory: vadModelDirectory
+                    vadModelDirectory: vadModelDirectory,
+                    modelID: modelID
                 )
                 let newState = await self.speechEngine.state
                 self.onSpeechEngineStateChange?(newState)
@@ -1081,16 +1411,24 @@ final class DictationCoordinator: AppResource {
         }
 
         let samples = audioCaptureService.snapshotSamples()
-        guard samples.count >= Self.minimumPartialSampleCount,
+        let activeSamples: [Float]
+        if didUserManuallyEditDuringSession {
+            let startIndex = min(protectedSampleCount, samples.count)
+            activeSamples = Array(samples[startIndex...])
+        } else {
+            activeSamples = samples
+        }
+        guard activeSamples.count >= Self.minimumPartialSampleCount,
               samples.count - lastPartialSampleCount >= Self.minimumPartialDeltaSamples else {
             return
         }
 
+        let editGeneration = manualEditGeneration
         isPartialTranscriptionInFlight = true
         defer { isPartialTranscriptionInFlight = false }
 
         let request = TranscriptionRequest(
-            samples: samples,
+            samples: activeSamples,
             sampleRate: AudioCaptureService.targetSampleRate
         )
 
@@ -1103,6 +1441,7 @@ final class DictationCoordinator: AppResource {
 
         guard !Task.isCancelled,
               sessionGeneration == generation,
+              manualEditGeneration == editGeneration,
               !isStoppingCapture,
               case .listening = state else {
             return
@@ -1116,18 +1455,78 @@ final class DictationCoordinator: AppResource {
             return
         }
 
-        var options = textProcessingOptionsProvider()
-        options.isPartial = true
-        options.useContextualAI = false
-        if options.targetAppName == nil {
-            options.targetAppName = expectedTarget?.localizedName
+        let stopCheck = VoiceCommandProcessor.stripTrailingStopPhrase(
+            from: partialResult.text,
+            wakePhrase: wakeWordPhraseProvider?() ?? WakeWordService.defaultWakePhrase
+        )
+        let rawForProcessing = stopCheck.text
+        let trimmedForProcessing = rawForProcessing.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if stopCheck.didTriggerStop && trimmedForProcessing.isEmpty {
+            lastPartialSampleCount = samples.count
+            lastPartialRawText = rawForProcessing
+            stopCaptureAndDeliver(mode: .pasteAtCursor)
+            return
         }
 
-        let partialText: String
+        let options = resolvedTextProcessingOptions(
+            isPartial: true,
+            useContextualAI: false,
+            targetAppName: expectedTarget?.localizedName
+        )
+
+        let partialProcessed: TextProcessingResult
         do {
-            partialText = try textProcessingEngine.process(partialResult.text, options: options).processedText
+            partialProcessed = try textProcessingEngine.process(rawForProcessing, options: options)
         } catch {
-            partialText = trimmedRaw
+            partialProcessed = TextProcessingResult(
+                rawText: rawForProcessing,
+                processedText: trimmedForProcessing,
+                didApplyCleanup: false
+            )
+        }
+        let partialText = partialProcessed.processedText
+
+        if stopCheck.didTriggerStop {
+            lastPartialSampleCount = samples.count
+            lastPartialRawText = rawForProcessing
+            stopCaptureAndDeliver(mode: .pasteAtCursor)
+            return
+        }
+
+        if emptyCommandNoticeTitle(for: partialProcessed) != nil {
+            hudController.viewModel.liveTranscriptPreview = ""
+            if liveTypingSupported && !committedCursorText.isEmpty {
+                let intact = await textInsertionService.verifyCommittedSpanIntact(
+                    committedCursorText,
+                    expectedTarget: expectedTarget
+                )
+                guard !Task.isCancelled,
+                      sessionGeneration == generation,
+                      manualEditGeneration == editGeneration,
+                      !isStoppingCapture,
+                      case .listening = state else {
+                    return
+                }
+                if intact == false {
+                    handleManualKeyboardEdit()
+                    return
+                }
+                let erased = await textInsertionService.applyIncrementalDelta(
+                    eraseCount: committedCursorText.count,
+                    insertText: "",
+                    expectedTarget: expectedTarget
+                )
+                if erased {
+                    committedCursorText = ""
+                    lastPartialSampleCount = samples.count
+                    lastPartialRawText = rawForProcessing
+                }
+            } else {
+                lastPartialSampleCount = samples.count
+                lastPartialRawText = rawForProcessing
+            }
+            return
         }
 
         guard !partialText.isEmpty else {
@@ -1141,15 +1540,33 @@ final class DictationCoordinator: AppResource {
 
         guard liveTypingSupported else {
             lastPartialSampleCount = samples.count
-            lastPartialRawText = partialResult.text
+            lastPartialRawText = rawForProcessing
             return
         }
 
         let delta = Self.computeIncrementalDelta(from: committedCursorText, to: partialText)
         guard delta.eraseCount > 0 || !delta.insertText.isEmpty else {
             lastPartialSampleCount = samples.count
-            lastPartialRawText = partialResult.text
+            lastPartialRawText = rawForProcessing
             return
+        }
+
+        if !committedCursorText.isEmpty {
+            let intact = await textInsertionService.verifyCommittedSpanIntact(
+                committedCursorText,
+                expectedTarget: expectedTarget
+            )
+            guard !Task.isCancelled,
+                  sessionGeneration == generation,
+                  manualEditGeneration == editGeneration,
+                  !isStoppingCapture,
+                  case .listening = state else {
+                return
+            }
+            if intact == false {
+                handleManualKeyboardEdit()
+                return
+            }
         }
 
         let applied = await textInsertionService.applyIncrementalDelta(
@@ -1157,10 +1574,19 @@ final class DictationCoordinator: AppResource {
             insertText: delta.insertText,
             expectedTarget: expectedTarget
         )
+        guard sessionGeneration == generation, manualEditGeneration == editGeneration else {
+            return
+        }
         if applied {
             committedCursorText = partialText
             lastPartialSampleCount = samples.count
-            lastPartialRawText = partialResult.text
+            lastPartialRawText = rawForProcessing
+        } else if committedCursorText.isEmpty {
+            // Direct AX live typing isn't genuinely writable in this app (e.g. Electron/Antigravity/Chromium).
+            // Switch cleanly to atomic final-only Edit → Paste so nothing gets half-written or garbled.
+            liveTypingSupported = false
+            lastPartialSampleCount = samples.count
+            lastPartialRawText = rawForProcessing
         }
     }
 
@@ -1185,6 +1611,10 @@ final class DictationCoordinator: AppResource {
         lastPartialRawText = ""
         isPartialTranscriptionInFlight = false
         didPlayStartSound = false
+        didUserManuallyEditDuringSession = false
+        protectedRawPrefix = ""
+        protectedSampleCount = 0
+        manualEditGeneration = 0
         hudController.viewModel.liveTranscriptPreview = ""
     }
 
@@ -1204,7 +1634,7 @@ final class DictationCoordinator: AppResource {
             liveStreamingTask?.cancel()
             liveStreamingTask = nil
             hotkeyService.isDictationActive = false
-            activeTargetApp = nil
+            releaseSessionTargetAndMedia()
             presentNoticeAndReturnToIdle(
                 title: "Microphone Interrupted",
                 detail: captureError.localizedDescription,
@@ -1239,7 +1669,7 @@ final class DictationCoordinator: AppResource {
         case .pasted:
             playSoundIfEnabled { $0.playFinished() }
             resetLiveStreamingState()
-            hudController.showSuccess("Inserted")
+            hudController.showSuccess("Done!")
             state = .idle
         case let .copiedToClipboard(reason):
             let detail: String = switch reason {
@@ -1331,6 +1761,57 @@ final class DictationCoordinator: AppResource {
             return nil
         }
         return (asr, vad)
+    }
+
+    private func resolvedTextProcessingOptions(
+        isPartial: Bool,
+        useContextualAI: Bool?,
+        targetAppName: String?
+    ) -> TextProcessingOptions {
+        var options = textProcessingOptionsProvider()
+        options.isPartial = isPartial
+        if let useContextualAI {
+            options.useContextualAI = useContextualAI
+        }
+        if let vocabularyEntriesProvider {
+            options.vocabularyEntries = vocabularyEntriesProvider()
+        }
+        if let voiceCommandsEnabledProvider {
+            options.voiceCommandsEnabled = voiceCommandsEnabledProvider()
+        }
+        if options.targetAppName == nil {
+            options.targetAppName = targetAppName
+        }
+        return options
+    }
+
+    private func pauseMediaWithoutBlocking() {
+        guard let mediaPlaybackService, mediaPlaybackService.isEnabled else {
+            return
+        }
+        didRequestMediaPause = true
+        Task { @MainActor in
+            await mediaPlaybackService.pauseIfPlaying()
+        }
+    }
+
+    private func resumeMediaIfNeeded() {
+        guard didRequestMediaPause, let mediaPlaybackService else {
+            return
+        }
+        didRequestMediaPause = false
+        Task { @MainActor in
+            await mediaPlaybackService.resumeIfPaused()
+        }
+    }
+
+    private func releaseSessionTargetAndMedia() {
+        activeTargetApp = nil
+        activeTargetElement = nil
+        hotkeyService.activeTargetPID = nil
+        textInsertionService.clearLockedTarget()
+        resumeMediaIfNeeded()
+        wakeWordService?.resumeAfterDictation()
     }
 
     private func normalizedLevel(fromRMS rms: Float) -> Float {

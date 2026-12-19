@@ -589,6 +589,44 @@ final class AudioCaptureService: AppResource {
         return preferredBuiltInDevice(from: availableDevices) != nil
     }
 
+    /// Returns `true` if the default output, default input, or any connected CoreAudio device uses Bluetooth transport.
+    nonisolated static func isBluetoothAudioDeviceConnected() -> Bool {
+        let candidateIDs: [AudioDeviceID] = [
+            defaultOutputDeviceID(),
+            defaultInputDeviceID()
+        ] + allCoreAudioDeviceIDs()
+
+        var checked = Set<AudioDeviceID>()
+        for deviceID in candidateIDs where deviceID != kAudioObjectUnknown && checked.insert(deviceID).inserted {
+            let transport = uint32Property(deviceID: deviceID, selector: kAudioDevicePropertyTransportType)
+            if isBluetoothTransport(transport) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns the `AudioDeviceID` of the built-in microphone (transport `kAudioDeviceTransportTypeBuiltIn` with input channels > 0), preferring the default input if it is built-in.
+    nonisolated static func builtInMicrophoneDeviceID() -> AudioDeviceID? {
+        let defaultID = defaultInputDeviceID()
+        var fallbackID: AudioDeviceID?
+
+        for deviceID in allCoreAudioDeviceIDs() where deviceID != kAudioObjectUnknown {
+            let transport = uint32Property(deviceID: deviceID, selector: kAudioDevicePropertyTransportType)
+            guard transport == kAudioDeviceTransportTypeBuiltIn,
+                  deviceInputChannelCount(deviceID) > 0 else {
+                continue
+            }
+            if deviceID == defaultID {
+                return deviceID
+            }
+            if fallbackID == nil {
+                fallbackID = deviceID
+            }
+        }
+        return fallbackID
+    }
+
     // MARK: - Private Helpers
 
     private var isAutomaticInputMode: Bool {
@@ -1263,6 +1301,92 @@ final class AudioCaptureService: AppResource {
         )
         let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &propertySize, &value)
         return status == noErr ? value : nil
+    }
+
+    nonisolated private static func allCoreAudioDeviceIDs() -> [AudioDeviceID] {
+        var devicesAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        var dataSize: UInt32 = 0
+        let sizeStatus = AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddress,
+            0,
+            nil,
+            &dataSize
+        )
+        guard sizeStatus == noErr, dataSize > 0 else {
+            return []
+        }
+
+        let deviceCount = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: AudioDeviceID(kAudioObjectUnknown), count: deviceCount)
+        let listStatus = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddress,
+            0,
+            nil,
+            &dataSize,
+            &deviceIDs
+        )
+        return listStatus == noErr ? deviceIDs : []
+    }
+
+    nonisolated private static func defaultOutputDeviceID() -> AudioDeviceID {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var propertySize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &propertySize,
+            &deviceID
+        )
+        return status == noErr ? deviceID : AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    nonisolated private static func deviceInputChannelCount(_ deviceID: AudioDeviceID) -> Int {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        let sizeStatus = AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &dataSize)
+        guard sizeStatus == noErr, dataSize >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return 0
+        }
+
+        let rawPointer = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(dataSize),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawPointer.deallocate() }
+
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, rawPointer)
+        guard status == noErr else {
+            return 0
+        }
+
+        let bufferListPointer = rawPointer.assumingMemoryBound(to: AudioBufferList.self)
+        let buffers = UnsafeMutableAudioBufferListPointer(bufferListPointer)
+        return buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    nonisolated private static func isBluetoothTransport(_ transportType: UInt32?) -> Bool {
+        guard let transportType else { return false }
+        return transportType == kAudioDeviceTransportTypeBluetooth
+            || transportType == kAudioDeviceTransportTypeBluetoothLE
     }
 
     nonisolated private static func defaultInputDeviceName() -> String? {

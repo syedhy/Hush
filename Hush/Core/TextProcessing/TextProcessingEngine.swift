@@ -9,6 +9,8 @@ public struct TextProcessingOptions: Equatable, Hashable, Sendable, Codable {
     public var useContextualAI: Bool
     public var targetAppName: String?
     public var isPartial: Bool
+    public var vocabularyEntries: [VocabularyEntry]
+    public var voiceCommandsEnabled: Bool
 
     public init(
         isEnabled: Bool = true,
@@ -17,7 +19,9 @@ public struct TextProcessingOptions: Equatable, Hashable, Sendable, Codable {
         capitalizeSentences: Bool = true,
         useContextualAI: Bool = false,
         targetAppName: String? = nil,
-        isPartial: Bool = false
+        isPartial: Bool = false,
+        vocabularyEntries: [VocabularyEntry] = [],
+        voiceCommandsEnabled: Bool = false
     ) {
         self.isEnabled = isEnabled
         self.removeFillers = removeFillers
@@ -26,6 +30,33 @@ public struct TextProcessingOptions: Equatable, Hashable, Sendable, Codable {
         self.useContextualAI = useContextualAI
         self.targetAppName = targetAppName
         self.isPartial = isPartial
+        self.vocabularyEntries = vocabularyEntries
+        self.voiceCommandsEnabled = voiceCommandsEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled
+        case removeFillers
+        case normalizePunctuation
+        case capitalizeSentences
+        case useContextualAI
+        case targetAppName
+        case isPartial
+        case vocabularyEntries
+        case voiceCommandsEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.isEnabled = try container.decode(Bool.self, forKey: .isEnabled)
+        self.removeFillers = try container.decode(Bool.self, forKey: .removeFillers)
+        self.normalizePunctuation = try container.decode(Bool.self, forKey: .normalizePunctuation)
+        self.capitalizeSentences = try container.decode(Bool.self, forKey: .capitalizeSentences)
+        self.useContextualAI = try container.decodeIfPresent(Bool.self, forKey: .useContextualAI) ?? false
+        self.targetAppName = try container.decodeIfPresent(String.self, forKey: .targetAppName)
+        self.isPartial = try container.decodeIfPresent(Bool.self, forKey: .isPartial) ?? false
+        self.vocabularyEntries = try container.decodeIfPresent([VocabularyEntry].self, forKey: .vocabularyEntries) ?? []
+        self.voiceCommandsEnabled = try container.decodeIfPresent(Bool.self, forKey: .voiceCommandsEnabled) ?? false
     }
 
     /// Standard V1 cleanup profile with deterministic punctuation, capitalization, and safe filler removal enabled.
@@ -64,6 +95,8 @@ public struct TextProcessingResult: Equatable, Sendable {
     public let usedFallback: Bool
     public let removedFillerCount: Int
     public let didApplyContextualAI: Bool
+    public let didScratch: Bool
+    public let appliedVoiceCommands: [VoiceCommand]
 
     public init(
         rawText: String,
@@ -71,7 +104,9 @@ public struct TextProcessingResult: Equatable, Sendable {
         didApplyCleanup: Bool,
         usedFallback: Bool = false,
         removedFillerCount: Int = 0,
-        didApplyContextualAI: Bool = false
+        didApplyContextualAI: Bool = false,
+        didScratch: Bool = false,
+        appliedVoiceCommands: [VoiceCommand] = []
     ) {
         self.rawText = rawText
         self.processedText = processedText
@@ -79,56 +114,59 @@ public struct TextProcessingResult: Equatable, Sendable {
         self.usedFallback = usedFallback
         self.removedFillerCount = removedFillerCount
         self.didApplyContextualAI = didApplyContextualAI
+        self.didScratch = didScratch
+        self.appliedVoiceCommands = appliedVoiceCommands
     }
 }
 
-/// Errors thrown by `TextProcessingEngine` implementations.
-public enum TextProcessingError: Error, LocalizedError, Equatable, Sendable {
+/// Errors thrown by text-processing engines before fallback is applied.
+public enum TextProcessingError: LocalizedError, Equatable, Sendable {
     case emptyOutput
     case processingFailed(String)
+    case modelUnavailable(String)
 
     public var errorDescription: String? {
         switch self {
         case .emptyOutput:
-            return "Text processing produced empty output from non-empty input."
+            return "Text processing produced an empty result."
         case let .processingFailed(reason):
             return "Text processing failed: \(reason)"
+        case let .modelUnavailable(reason):
+            return reason
         }
     }
 }
 
-/// Pure-Swift abstraction over post-transcription text cleanup.
+/// Abstraction separating post-transcription text cleanup from speech recognition.
 public protocol TextProcessingEngine: Sendable {
     func process(_ rawText: String, options: TextProcessingOptions) throws -> TextProcessingResult
     func processAsync(_ rawText: String, options: TextProcessingOptions) async -> TextProcessingResult
 }
 
 public extension TextProcessingEngine {
-    /// Default asynchronous entry point that delegates to `processWithFallback`.
-    func processAsync(
-        _ rawText: String,
-        options: TextProcessingOptions = .default
-    ) async -> TextProcessingResult {
+    /// Default asynchronous hook forwarding to synchronous `processWithFallback`.
+    func processAsync(_ rawText: String, options: TextProcessingOptions) async -> TextProcessingResult {
         processWithFallback(rawText, options: options)
     }
 
-    /// Runs `process(_:options:)` and guarantees raw-text preservation (`usedFallback == true`)
-    /// if processing throws or yields empty/whitespace-only text from non-whitespace input.
-    func processWithFallback(
-        _ rawText: String,
-        options: TextProcessingOptions = .default
-    ) -> TextProcessingResult {
-        let hasNonWhitespaceInput = !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
+    /// Runs `process(_:options:)` and always preserves `rawText` when cleanup throws or
+    /// unexpectedly produces an empty string from non-whitespace input.
+    func processWithFallback(_ rawText: String, options: TextProcessingOptions) -> TextProcessingResult {
         do {
             let result = try process(rawText, options: options)
-            if hasNonWhitespaceInput && result.processedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let intentionalEmptyCommand = result.didScratch || result.appliedVoiceCommands.contains(.scratchThat)
+            if !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               result.processedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !intentionalEmptyCommand {
                 return TextProcessingResult(
                     rawText: rawText,
                     processedText: rawText,
                     didApplyCleanup: false,
                     usedFallback: true,
-                    removedFillerCount: 0
+                    removedFillerCount: 0,
+                    didApplyContextualAI: false,
+                    didScratch: false,
+                    appliedVoiceCommands: result.appliedVoiceCommands
                 )
             }
             return result
@@ -138,7 +176,8 @@ public extension TextProcessingEngine {
                 processedText: rawText,
                 didApplyCleanup: false,
                 usedFallback: true,
-                removedFillerCount: 0
+                removedFillerCount: 0,
+                didApplyContextualAI: false
             )
         }
     }

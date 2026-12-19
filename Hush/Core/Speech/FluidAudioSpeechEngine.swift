@@ -2,19 +2,20 @@ import Accelerate
 import CoreML
 import FluidAudioShim
 import Foundation
+import os
 
-/// On-device `SpeechEngine` backed by FluidAudio Parakeet Ultra (ANE) and Silero VAD v6.2.1.
+/// On-device `SpeechEngine` backed by FluidAudio Parakeet models (ANE) and Silero VAD v6.2.1.
 public actor FluidAudioSpeechEngine: SpeechEngine {
-    public nonisolated let modelInfo = SpeechModelInfo(
-        id: ModelManifest.parakeetUltra.id,
-        displayName: "Parakeet Ultra",
-        version: "0.18.7",
-        license: "CC-BY-4.0 (Parakeet) + MIT (Silero VAD)",
-        languagesSummary: "25 European languages (incl. English)",
-        approximateSizeBytes: ModelManifest.parakeetUltra.totalSizeBytes
+    private nonisolated let modelInfoLock = OSAllocatedUnfairLock(
+        initialState: FluidAudioSpeechEngine.makeModelInfo(for: .defaultChoice)
     )
 
+    public nonisolated var modelInfo: SpeechModelInfo {
+        modelInfoLock.withLock { $0 }
+    }
+
     public private(set) var state: SpeechEngineState = .unloaded
+    public private(set) var loadedModelID: String?
 
     public static let expectedSampleRate: Double = 16_000
     public static let minimumSamples: Int = 4_800 // 0.3 s at 16 kHz
@@ -38,15 +39,42 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
 
     private var asrManager: AsrManager?
     private var vadManager: VadManager?
+    private var loadedModelVersion: AsrModelVersion = .ultra
     private var isTranscribingPartial = false
     private var partialCompletionWaiters: [CheckedContinuation<Void, Never>] = []
+    private var transcriptionCompletionWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init() {}
 
     public func loadModels(asrDirectory: URL, vadModelDirectory: URL) async throws {
+        let inferredID = Self.inferModelID(from: asrDirectory)
+        try await loadModels(asrDirectory: asrDirectory, vadModelDirectory: vadModelDirectory, modelID: inferredID)
+    }
+
+    /// Loads or switches the active FluidAudio ASR model without corrupting in-flight dictation.
+    public func loadModels(asrDirectory: URL, vadModelDirectory: URL, modelID: String) async throws {
+        // Wait for any in-flight dictation transcription or partial decode to finish before swapping models.
+        while case .transcribing = state {
+            await withCheckedContinuation { continuation in
+                transcriptionCompletionWaiters.append(continuation)
+            }
+        }
+        while isTranscribingPartial {
+            await withCheckedContinuation { continuation in
+                partialCompletionWaiters.append(continuation)
+            }
+        }
+
         if case .loading = state {
             throw SpeechEngineError.alreadyLoading
         }
+
+        let previousAsr = asrManager
+        let previousVad = vadManager
+        let previousVersion = loadedModelVersion
+        let previousModelID = loadedModelID
+        let previousModelInfo = modelInfo
+        let hadLoadedModel = (previousAsr != nil && previousVad != nil)
 
         state = .loading
         ModelHub.offlineMode = true
@@ -60,6 +88,10 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
                 throw SpeechEngineError.modelFilesMissing(asrDirectory.path)
             }
 
+            let targetVersion = Self.asrModelVersion(for: modelID)
+            let targetChoice = ASRModelChoice.choice(for: modelID) ?? .defaultChoice
+            let targetInfo = Self.makeModelInfo(for: targetChoice)
+
             let vadMLModel = try MLModel(contentsOf: vadBundleURL)
             let vadConfig = VadConfig(
                 defaultThreshold: Self.vadThreshold,
@@ -67,21 +99,97 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
             )
             let loadedVadManager = VadManager(config: vadConfig, vadModel: vadMLModel)
 
-            let asrModels = try AsrModels.loadLocal(from: asrDirectory, version: .ultra)
+            let asrModels = try AsrModels.loadLocal(from: asrDirectory, version: targetVersion)
             let loadedAsrManager = AsrManager(config: .default)
             try await loadedAsrManager.loadModels(asrModels)
 
             self.vadManager = loadedVadManager
             self.asrManager = loadedAsrManager
-            self.state = .ready(modelInfo)
+            self.loadedModelVersion = targetVersion
+            self.loadedModelID = targetChoice.id
+            self.modelInfoLock.withLock { $0 = targetInfo }
+            self.state = .ready(targetInfo)
+
+            if let previousAsr, previousAsr !== loadedAsrManager {
+                await previousAsr.cleanup()
+            }
         } catch let engineError as SpeechEngineError {
-            self.state = .failed(engineError.localizedDescription)
+            if hadLoadedModel {
+                self.asrManager = previousAsr
+                self.vadManager = previousVad
+                self.loadedModelVersion = previousVersion
+                self.loadedModelID = previousModelID
+                self.modelInfoLock.withLock { $0 = previousModelInfo }
+                self.state = .ready(previousModelInfo)
+            } else {
+                self.state = .failed(engineError.localizedDescription)
+            }
             throw engineError
         } catch {
             let message = error.localizedDescription
-            self.state = .failed(message)
+            if hadLoadedModel {
+                self.asrManager = previousAsr
+                self.vadManager = previousVad
+                self.loadedModelVersion = previousVersion
+                self.loadedModelID = previousModelID
+                self.modelInfoLock.withLock { $0 = previousModelInfo }
+                self.state = .ready(previousModelInfo)
+            } else {
+                self.state = .failed(message)
+            }
             throw SpeechEngineError.modelLoadFailed(message)
         }
+    }
+
+    /// Convenience helper to load the currently selected model from `ModelManager`.
+    public func loadSelectedModel(from modelManager: ModelManager) async throws {
+        let (modelID, asrDir, vadDir, isInstalled) = await MainActor.run {
+            let id = modelManager.selectedModelID
+            let asr = modelManager.asrModelDirectory
+            let vad = modelManager.vadModelDirectory
+            let ok = modelManager.checkLocalAvailability()
+            return (id, asr, vad, ok)
+        }
+        guard isInstalled else {
+            throw SpeechEngineError.modelFilesMissing(asrDir.path)
+        }
+        try await loadModels(asrDirectory: asrDir, vadModelDirectory: vadDir, modelID: modelID)
+    }
+
+    /// Maps a catalog model ID to FluidAudio's `AsrModelVersion`.
+    public nonisolated static func asrModelVersion(for modelID: String) -> AsrModelVersion {
+        switch modelID {
+        case ModelManifest.parakeetV2.id:
+            return .v2
+        case ModelManifest.parakeetV3.id:
+            return .v3
+        case ModelManifest.parakeetRedux.id:
+            return .redux
+        case ModelManifest.parakeetTdtCtc110m.id:
+            return .tdtCtc110m
+        default:
+            return .ultra
+        }
+    }
+
+    /// Infers a catalog model ID from an on-disk model directory path.
+    public nonisolated static func inferModelID(from directory: URL) -> String {
+        let path = directory.path
+        for choice in ASRModelChoice.allChoices where path.contains(choice.id) {
+            return choice.id
+        }
+        return ASRModelChoice.defaultChoice.id
+    }
+
+    private nonisolated static func makeModelInfo(for choice: ASRModelChoice) -> SpeechModelInfo {
+        SpeechModelInfo(
+            id: choice.id,
+            displayName: choice.technicalName,
+            version: "0.18.7",
+            license: "CC-BY-4.0 (Parakeet) + MIT (Silero VAD)",
+            languagesSummary: choice.languagesSummary,
+            approximateSizeBytes: choice.sizeBytes
+        )
     }
 
     public func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionResult {
@@ -115,6 +223,11 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
         defer {
             if case .transcribing = state {
                 state = .ready(modelInfo)
+            }
+            let waiters = transcriptionCompletionWaiters
+            transcriptionCompletionWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
             }
         }
 
@@ -196,7 +309,14 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
         await asrManager?.cleanup()
         asrManager = nil
         vadManager = nil
+        loadedModelID = nil
+        loadedModelVersion = .ultra
         state = .unloaded
+        let waiters = transcriptionCompletionWaiters
+        transcriptionCompletionWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
     }
 
     /// Pure VAD gating decision: uses Silero chunks `>= 0.28`, falling back to full-buffer decode
@@ -257,7 +377,7 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
         let gatedSamples = Array(samples[sampleRange])
         let vadTrimmedDuration = Double(gatedSamples.count) / Self.expectedSampleRate
 
-        var decoderState = TdtDecoderState.make(decoderLayers: 2)
+        var decoderState = TdtDecoderState.make(decoderLayers: loadedModelVersion.decoderLayers)
         let clock = ContinuousClock()
         let startInstant = clock.now
         let asrResult = try await asrManager.transcribe(gatedSamples, decoderState: &decoderState)

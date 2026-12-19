@@ -11,15 +11,40 @@ final class FloatingHUDController: AppResource {
         static let recoverableNoticeAutoHideSeconds: TimeInterval = 7.0
     }
 
+    static let customOriginXKey = "hudCustomOriginX"
+    static let customOriginYKey = "hudCustomOriginY"
+
     let viewModel: HUDViewModel
     let panel: FloatingHUDPanel
     let hostingView: NSHostingView<FloatingHUDView>
 
+    private let userDefaults: UserDefaults
     private(set) var hudGeneration: UInt64 = 0
     private var autoHideTask: Task<Void, Never>?
+    private var dragStartMouseLocation: NSPoint?
+    private var dragStartPanelOrigin: NSPoint?
 
-    init(viewModel: HUDViewModel = HUDViewModel()) {
+    var hasCustomPosition: Bool {
+        savedCustomOrigin != nil
+    }
+
+    var savedCustomOrigin: NSPoint? {
+        guard userDefaults.object(forKey: Self.customOriginXKey) != nil,
+              userDefaults.object(forKey: Self.customOriginYKey) != nil else {
+            return nil
+        }
+        let x = userDefaults.double(forKey: Self.customOriginXKey)
+        let y = userDefaults.double(forKey: Self.customOriginYKey)
+        guard x.isFinite, y.isFinite else { return nil }
+        return NSPoint(x: x, y: y)
+    }
+
+    init(
+        viewModel: HUDViewModel = HUDViewModel(),
+        userDefaults: UserDefaults = .standard
+    ) {
         self.viewModel = viewModel
+        self.userDefaults = userDefaults
         self.panel = FloatingHUDPanel()
         let rootView = FloatingHUDView(viewModel: viewModel)
         let hostingView = FloatingHUDHostingView(rootView: rootView)
@@ -32,6 +57,81 @@ final class FloatingHUDController: AppResource {
                 self?.hideImmediately()
             }
         }
+        if viewModel.onDragBegan == nil {
+            viewModel.onDragBegan = { [weak self] in
+                self?.beginDrag()
+            }
+        }
+        if viewModel.onDragChanged == nil {
+            viewModel.onDragChanged = { [weak self] in
+                self?.updateDrag()
+            }
+        }
+        if viewModel.onDragEnded == nil {
+            viewModel.onDragEnded = { [weak self] in
+                self?.endDrag()
+            }
+        }
+        if viewModel.onDragCancelled == nil {
+            viewModel.onDragCancelled = { [weak self] in
+                self?.cancelDrag()
+            }
+        }
+    }
+
+    /// Clears the saved custom pill position and returns the HUD to default bottom-center placement.
+    func resetPosition() {
+        cancelDrag()
+        userDefaults.removeObject(forKey: Self.customOriginXKey)
+        userDefaults.removeObject(forKey: Self.customOriginYKey)
+        guard panel.isVisible else { return }
+        let fittingSize = measuredFittingSize()
+        let screen = panel.screen ?? activeScreen()
+        let targetFrame = centeredBottomFrame(for: fittingSize, on: screen)
+        applyFrame(targetFrame, animated: true)
+    }
+
+    /// Begins tracking a pointer drag using screen coordinates so window movement never oscillates.
+    func beginDrag(at mouseLocation: NSPoint = NSEvent.mouseLocation) {
+        guard mouseLocation.x.isFinite, mouseLocation.y.isFinite else { return }
+        dragStartMouseLocation = mouseLocation
+        dragStartPanelOrigin = panel.frame.origin
+    }
+
+    /// Moves the panel smoothly to follow the pointer while clamping strictly inside the target screen's visible frame.
+    func updateDrag(to mouseLocation: NSPoint = NSEvent.mouseLocation) {
+        guard let startMouse = dragStartMouseLocation,
+              let startOrigin = dragStartPanelOrigin,
+              mouseLocation.x.isFinite,
+              mouseLocation.y.isFinite else {
+            return
+        }
+        let proposedOrigin = NSPoint(
+            x: (startOrigin.x + (mouseLocation.x - startMouse.x)).rounded(),
+            y: (startOrigin.y + (mouseLocation.y - startMouse.y)).rounded()
+        )
+        let targetScreen = screenContaining(point: mouseLocation) ?? panel.screen ?? activeScreen()
+        let clampedOrigin = clampedOrigin(proposedOrigin, size: panel.frame.size, on: targetScreen)
+        panel.setFrameOrigin(clampedOrigin)
+    }
+
+    /// Finishes the current drag and persists the pill's new position for subsequent dictations.
+    func endDrag() {
+        guard dragStartMouseLocation != nil else { return }
+        dragStartMouseLocation = nil
+        dragStartPanelOrigin = nil
+        let targetScreen = panel.screen ?? activeScreen()
+        let finalOrigin = clampedOrigin(panel.frame.origin, size: panel.frame.size, on: targetScreen)
+        if finalOrigin != panel.frame.origin {
+            panel.setFrameOrigin(finalOrigin)
+        }
+        persistCustomOrigin(finalOrigin)
+    }
+
+    /// Cancels an in-progress drag without changing the previously saved custom position.
+    func cancelDrag() {
+        dragStartMouseLocation = nil
+        dragStartPanelOrigin = nil
     }
 
     func showArming() {
@@ -111,6 +211,7 @@ final class FloatingHUDController: AppResource {
     func hideImmediately() {
         autoHideTask?.cancel()
         autoHideTask = nil
+        cancelDrag()
         hudGeneration &+= 1
         viewModel.resetLevelHistory()
         viewModel.liveTranscriptPreview = ""
@@ -149,10 +250,7 @@ final class FloatingHUDController: AppResource {
 
     private func presentPanel(repositionToActiveScreen: Bool) {
         let fittingSize = measuredFittingSize()
-        let screen = repositionToActiveScreen
-            ? activeScreen()
-            : (panel.screen ?? activeScreen())
-        let targetFrame = centeredBottomFrame(for: fittingSize, on: screen)
+        let targetFrame = resolvedFrame(for: fittingSize, repositionToActiveScreen: repositionToActiveScreen)
 
         if panel.isVisible {
             applyFrame(targetFrame, animated: true)
@@ -163,6 +261,8 @@ final class FloatingHUDController: AppResource {
     }
 
     private func resizeCurrentPanelIfNeeded() {
+        // Avoid fighting an active pointer drag if size subtly changes mid-drag.
+        guard dragStartMouseLocation == nil else { return }
         let fittingSize = measuredFittingSize()
         let currentSize = panel.frame.size
         guard abs(fittingSize.width - currentSize.width) > 1.0 ||
@@ -170,9 +270,58 @@ final class FloatingHUDController: AppResource {
             return
         }
 
-        let screen = panel.screen ?? activeScreen()
-        let targetFrame = centeredBottomFrame(for: fittingSize, on: screen)
+        let targetFrame = resolvedFrame(for: fittingSize, repositionToActiveScreen: false)
         applyFrame(targetFrame, animated: false)
+    }
+
+    private func resolvedFrame(for size: NSSize, repositionToActiveScreen: Bool) -> NSRect {
+        if hasCustomPosition || dragStartMouseLocation != nil {
+            if repositionToActiveScreen, let savedOrigin = savedCustomOrigin {
+                let savedCenter = NSPoint(
+                    x: savedOrigin.x + (size.width / 2.0),
+                    y: savedOrigin.y + (size.height / 2.0)
+                )
+                let screen = screenContaining(point: savedCenter) ?? activeScreen()
+                let clamped = clampedOrigin(savedOrigin, size: size, on: screen)
+                return NSRect(origin: clamped, size: size)
+            } else {
+                let currentFrame = panel.frame
+                let anchoredOrigin = NSPoint(
+                    x: (currentFrame.midX - (size.width / 2.0)).rounded(),
+                    y: (currentFrame.midY - (size.height / 2.0)).rounded()
+                )
+                let screen = panel.screen ?? activeScreen()
+                let clamped = clampedOrigin(anchoredOrigin, size: size, on: screen)
+                return NSRect(origin: clamped, size: size)
+            }
+        }
+
+        let screen = repositionToActiveScreen
+            ? activeScreen()
+            : (panel.screen ?? activeScreen())
+        return centeredBottomFrame(for: size, on: screen)
+    }
+
+    private func persistCustomOrigin(_ origin: NSPoint) {
+        guard origin.x.isFinite, origin.y.isFinite else { return }
+        userDefaults.set(Double(origin.x), forKey: Self.customOriginXKey)
+        userDefaults.set(Double(origin.y), forKey: Self.customOriginYKey)
+    }
+
+    private func clampedOrigin(_ origin: NSPoint, size: NSSize, on screen: NSScreen?) -> NSPoint {
+        guard let visibleFrame = screen?.visibleFrame else {
+            return origin
+        }
+        let maxX = max(visibleFrame.minX, visibleFrame.maxX - size.width)
+        let maxY = max(visibleFrame.minY, visibleFrame.maxY - size.height)
+        return NSPoint(
+            x: min(max(origin.x, visibleFrame.minX), maxX).rounded(),
+            y: min(max(origin.y, visibleFrame.minY), maxY).rounded()
+        )
+    }
+
+    private func screenContaining(point: NSPoint) -> NSScreen? {
+        NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) })
     }
 
     private func measuredFittingSize() -> NSSize {

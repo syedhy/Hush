@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Minimal refined-sketchbook floating dictation pill driven by `HUDViewModel`.
@@ -5,6 +6,7 @@ struct FloatingHUDView: View {
     let viewModel: HUDViewModel
 
     @State private var copiedNoticeFeedback = false
+    @State private var isDragging = false
 
     private static let card = DoodleTheme.Colors.paperBright
     private static let surfaceTint = DoodleTheme.Colors.paperWarm
@@ -21,53 +23,112 @@ struct FloatingHUDView: View {
                     cardContent
                         .padding(.horizontal, 16)
                         .padding(.vertical, 13)
-                        .frame(minWidth: 290, maxWidth: 400, alignment: .leading)
+                        .frame(minWidth: 290, maxWidth: 400, alignment: .center)
                         .background {
                             cleanPillBackground(shape: shape)
+                                .overlay {
+                                    DragCursorOverlay(isDragging: isDragging)
+                                        .clipShape(shape)
+                                }
                         }
+                        .contentShape(shape)
                 } else if case .listening = viewModel.phase {
+                    let shape = Capsule()
                     cardContent
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
                         .frame(minWidth: 168, maxWidth: 206, minHeight: 44, alignment: .center)
                         .background {
-                            cleanPillBackground(shape: Capsule())
+                            cleanPillBackground(shape: shape)
+                                .overlay {
+                                    DragCursorOverlay(isDragging: isDragging)
+                                        .clipShape(shape)
+                                }
                         }
+                        .contentShape(shape)
                 } else if case .arming = viewModel.phase {
+                    let shape = Capsule()
                     cardContent
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
                         .frame(minWidth: 168, maxWidth: 206, minHeight: 44, alignment: .leading)
                         .background {
-                            cleanPillBackground(shape: Capsule())
+                            cleanPillBackground(shape: shape)
+                                .overlay {
+                                    DragCursorOverlay(isDragging: isDragging)
+                                        .clipShape(shape)
+                                }
                         }
+                        .contentShape(shape)
                 } else if case .processing = viewModel.phase {
+                    let shape = Capsule()
                     cardContent
                         .padding(.horizontal, 15)
                         .padding(.vertical, 9)
                         .frame(minWidth: 150, maxWidth: 210, minHeight: 44, alignment: .leading)
                         .background {
-                            cleanPillBackground(shape: Capsule())
+                            cleanPillBackground(shape: shape)
+                                .overlay {
+                                    DragCursorOverlay(isDragging: isDragging)
+                                        .clipShape(shape)
+                                }
                         }
+                        .contentShape(shape)
                 } else {
+                    let shape = Capsule()
                     cardContent
                         .padding(.horizontal, 15)
                         .padding(.vertical, 9)
                         .frame(minWidth: 160, maxWidth: 270, minHeight: 44, alignment: .leading)
                         .background {
-                            cleanPillBackground(shape: Capsule())
+                            cleanPillBackground(shape: shape)
+                                .overlay {
+                                    DragCursorOverlay(isDragging: isDragging)
+                                        .clipShape(shape)
+                                }
                         }
+                        .contentShape(shape)
                 }
             }
+            .gesture(pillDragGesture)
             // Generous 24pt outer padding keeps the soft drop shadow unclipped inside the borderless NSPanel.
             .padding(.horizontal, 24)
             .padding(.vertical, 24)
-            .onChange(of: viewModel.phase) { _, _ in
+            .onChange(of: viewModel.phase) { _, nextPhase in
                 if copiedNoticeFeedback {
                     copiedNoticeFeedback = false
                 }
+                if !nextPhase.isVisible {
+                    cancelDragIfActive()
+                }
+            }
+            .onDisappear {
+                cancelDragIfActive()
             }
         }
+    }
+
+    private var pillDragGesture: some Gesture {
+        DragGesture(minimumDistance: 3, coordinateSpace: .global)
+            .onChanged { _ in
+                if !isDragging {
+                    isDragging = true
+                    viewModel.onDragBegan?()
+                }
+                viewModel.onDragChanged?()
+            }
+            .onEnded { _ in
+                if isDragging {
+                    isDragging = false
+                    viewModel.onDragEnded?()
+                }
+            }
+    }
+
+    private func cancelDragIfActive() {
+        guard isDragging else { return }
+        isDragging = false
+        viewModel.onDragCancelled?()
     }
 
     @ViewBuilder
@@ -184,8 +245,8 @@ struct FloatingHUDView: View {
         style: HUDNoticeStyle,
         recoverableText: String?
     ) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            ZStack {
+        HStack(alignment: .center, spacing: 10) {
+            ZStack(alignment: .center) {
                 Circle()
                     .fill(noticeColor(for: style))
                     .frame(width: 26, height: 26)
@@ -193,10 +254,11 @@ struct FloatingHUDView: View {
                 Image(systemName: noticeIconName(for: style))
                     .font(.system(size: 12, weight: .black))
                     .foregroundStyle(Self.ink)
+                    .frame(width: 26, height: 26, alignment: .center)
             }
-            .padding(.top, 1)
+            .frame(width: 26, height: 26)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.system(size: 13.5, weight: .bold, design: .rounded))
                     .foregroundStyle(Self.ink)
@@ -411,5 +473,76 @@ private struct CompactAcousticWaveform: View {
             return recent
         }
         return Array(repeating: 0, count: Self.displayBarCount - recent.count) + recent
+    }
+}
+
+/// Transparent cursor-tracking overlay showing subtle grab feedback (`openHand`/`closedHand`)
+/// on the visible pill without mutating the global `NSCursor` stack or stealing clicks.
+private struct DragCursorOverlay: NSViewRepresentable {
+    let isDragging: Bool
+
+    func makeNSView(context: Context) -> DragCursorTrackingView {
+        let view = DragCursorTrackingView()
+        view.isDragging = isDragging
+        return view
+    }
+
+    func updateNSView(_ nsView: DragCursorTrackingView, context: Context) {
+        nsView.isDragging = isDragging
+    }
+}
+
+@MainActor
+private final class DragCursorTrackingView: NSView {
+    var isDragging: Bool = false {
+        didSet {
+            guard oldValue != isDragging else { return }
+            updateCursorIfPointerInside()
+        }
+    }
+
+    private var trackingArea: NSTrackingArea?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // Never intercept mouse clicks or drags; SwiftUI handles gestures directly.
+        nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.cursorUpdate, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        (isDragging ? NSCursor.closedHand : NSCursor.openHand).set()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        (isDragging ? NSCursor.closedHand : NSCursor.openHand).set()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if !isDragging {
+            NSCursor.arrow.set()
+        }
+    }
+
+    private func updateCursorIfPointerInside() {
+        guard let window else { return }
+        let pointInWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let localPoint = convert(pointInWindow, from: nil)
+        if bounds.contains(localPoint) || isDragging {
+            (isDragging ? NSCursor.closedHand : NSCursor.openHand).set()
+        }
     }
 }

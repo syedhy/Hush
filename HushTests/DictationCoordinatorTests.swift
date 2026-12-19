@@ -15,10 +15,17 @@ private final class MockCoordinatorHotkeyService: HotkeyControlling {
             dictationActiveHistory.append(isDictationActive)
         }
     }
+    var activeTargetPID: pid_t? = nil {
+        didSet {
+            activeTargetPIDHistory.append(activeTargetPID)
+        }
+    }
+    var onManualKeyboardEdit: (@MainActor () -> Void)?
 
     let events: AsyncStream<HotkeyEvent>
     private let continuation: AsyncStream<HotkeyEvent>.Continuation
     private(set) var dictationActiveHistory: [Bool] = []
+    private(set) var activeTargetPIDHistory: [pid_t?] = []
     private(set) var stopCount = 0
 
     init() {
@@ -158,6 +165,7 @@ private actor MockCoordinatorSpeechEngine: SpeechEngine {
 
     private(set) var loadCallCount = 0
     private(set) var transcribeCallCount = 0
+    private(set) var transcribeRequests: [TranscriptionRequest] = []
     private(set) var partialTranscribeCallCount = 0
     private(set) var partialRequests: [TranscriptionRequest] = []
     var partialResultsQueue: [TranscriptionResult] = []
@@ -206,6 +214,7 @@ private actor MockCoordinatorSpeechEngine: SpeechEngine {
 
     func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionResult {
         transcribeCallCount += 1
+        transcribeRequests.append(request)
         guard case .ready = state else {
             throw SpeechEngineError.notLoaded
         }
@@ -308,10 +317,15 @@ private final class MockCoordinatorTextInserter: TextInserting {
     var liveTypingEnabled: Bool = false
     var applyIncrementalDeltaResult: Bool = true
     var simulatedCursorText: String = ""
+    var verifySpanResult: Bool? = true
+    var permanentCopyResult: Bool = false
+    private(set) var verifySpanCallCount = 0
+    private(set) var permanentCopiedTexts: [String] = []
     private(set) var canTypeLiveCallCount = 0
     private(set) var appliedDeltas: [(eraseCount: Int, insertText: String, expectedTarget: TargetAppSnapshot?)] = []
     private(set) var erasedCounts: [(count: Int, expectedTarget: TargetAppSnapshot?)] = []
     private(set) var insertedTexts: [(text: String, expectedTarget: TargetAppSnapshot?)] = []
+    private(set) var actionOrder: [String] = []
     private(set) var stopCount = 0
 
     func captureTargetApp() -> TargetAppSnapshot? {
@@ -319,6 +333,7 @@ private final class MockCoordinatorTextInserter: TextInserting {
     }
 
     func insert(_ text: String, expectedTarget: TargetAppSnapshot?) async -> TextInsertionOutcome {
+        actionOrder.append("insert")
         insertedTexts.append((text, expectedTarget))
         return nextOutcome
     }
@@ -333,6 +348,7 @@ private final class MockCoordinatorTextInserter: TextInserting {
         insertText: String,
         expectedTarget: TargetAppSnapshot?
     ) async -> Bool {
+        actionOrder.append("delta")
         appliedDeltas.append((eraseCount, insertText, expectedTarget))
         guard applyIncrementalDeltaResult else {
             return false
@@ -346,9 +362,21 @@ private final class MockCoordinatorTextInserter: TextInserting {
     }
 
     func eraseTypedCharacters(count: Int, expectedTarget: TargetAppSnapshot?) async {
+        actionOrder.append("erase")
         erasedCounts.append((count, expectedTarget))
         let removeCount = min(count, simulatedCursorText.count)
         simulatedCursorText.removeLast(removeCount)
+    }
+
+    func copyTextPermanently(_ text: String) -> Bool {
+        actionOrder.append("copyPermanent")
+        permanentCopiedTexts.append(text)
+        return permanentCopyResult
+    }
+
+    func verifyCommittedSpanIntact(_ expectedText: String, expectedTarget: TargetAppSnapshot?) async -> Bool? {
+        verifySpanCallCount += 1
+        return verifySpanResult
     }
 
     func stopAndCleanUp() {
@@ -579,7 +607,7 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertEqual(record?.usedFallback, false)
         XCTAssertEqual(record?.outcome, .pasted)
 
-        XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Inserted"))
+        XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Done!"))
         XCTAssertFalse(h.hotkey.isDictationActive)
     }
 
@@ -649,7 +677,7 @@ final class DictationCoordinatorTests: XCTestCase {
         let record = try? XCTUnwrap(h.completedRecords.value.first)
         XCTAssertEqual(record?.didApplyContextualAI, true)
         XCTAssertEqual(record?.outcome, .pasted)
-        XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Inserted"))
+        XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Done!"))
         XCTAssertFalse(h.hotkey.isDictationActive)
     }
 
@@ -997,7 +1025,7 @@ final class DictationCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(copyFinished)
         XCTAssertEqual(h.inserter.insertedTexts.count, 1)
-        XCTAssertEqual(h.copiedTexts.value, ["Hello from ui button."])
+        XCTAssertEqual(h.copiedTexts.value, ["Hello from ui button.", "Hello from ui button."])
         XCTAssertEqual(
             h.hud.viewModel.phase,
             .notice(
@@ -1610,6 +1638,7 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertTrue(h.inserter.insertedTexts.isEmpty)
         XCTAssertFalse(h.hud.events.contains(.processing))
         XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Done!"))
+        XCTAssertEqual(h.copiedTexts.value, ["Hello world."])
         XCTAssertEqual(h.hud.viewModel.liveTranscriptPreview, "")
 
         XCTAssertEqual(h.sound.startedCount, 1)
@@ -1668,6 +1697,7 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertEqual(transcribeCalls, 0)
         XCTAssertEqual(h.inserter.simulatedCursorText, "Silent tail test.")
         XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Done!"))
+        XCTAssertEqual(h.copiedTexts.value, ["Silent tail test."])
         XCTAssertEqual(h.sound.finishedCount, 1)
     }
 
@@ -1728,7 +1758,7 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertEqual(asyncOptions.count, 1)
         XCTAssertEqual(asyncOptions.first?.useContextualAI, true)
         XCTAssertEqual(h.inserter.simulatedCursorText, "Hello everyone here.")
-        XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Inserted"))
+        XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Done!"))
         XCTAssertEqual(h.sound.startedCount, 1)
         XCTAssertEqual(h.sound.finishedCount, 1)
     }
@@ -1786,6 +1816,589 @@ final class DictationCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(mutedDone)
         XCTAssertTrue(hMuted.sound.events.isEmpty)
+    }
+
+    func testMediaPauseResumeAndLockedTargetClearedOnExit() async {
+        @MainActor
+        final class MockMedia: MediaPlaybackControlling {
+            var isEnabled: Bool = true
+            var pausedApps: Set<MediaPlaybackApp> = []
+            var pauseCount = 0
+            var resumeCount = 0
+            func pauseIfPlaying() async { pauseCount += 1 }
+            func resumeIfPaused() async { resumeCount += 1 }
+        }
+
+        @MainActor
+        final class TrackingInserter: TextInserting {
+            var captureElementCount = 0
+            var clearCount = 0
+            var simulatedCursorText = ""
+            func captureTargetApp() -> TargetAppSnapshot? {
+                TargetAppSnapshot(processIdentifier: 99, bundleIdentifier: "com.apple.Notes", localizedName: "Notes")
+            }
+            func captureTargetElement() -> TargetElementSnapshot? {
+                captureElementCount += 1
+                return TargetElementSnapshot(app: captureTargetApp()!)
+            }
+            func clearLockedTarget() {
+                clearCount += 1
+            }
+            func insert(_ text: String, expectedTarget: TargetAppSnapshot?) async -> TextInsertionOutcome {
+                simulatedCursorText += text
+                return .pasted
+            }
+            func canTypeLiveAtCursor(expectedTarget: TargetAppSnapshot?) async -> Bool { false }
+            func applyIncrementalDelta(eraseCount: Int, insertText: String, expectedTarget: TargetAppSnapshot?) async -> Bool { false }
+            func eraseTypedCharacters(count: Int, expectedTarget: TargetAppSnapshot?) async {}
+            func stopAndCleanUp() {}
+        }
+
+        let hotkey = MockCoordinatorHotkeyService()
+        hotkey.triggerMode = .toggle
+        let audio = MockCoordinatorAudioCapture()
+        let speech = MockCoordinatorSpeechEngine()
+        let inserter = TrackingInserter()
+        let permissions = MockCoordinatorPermissions()
+        let modelManager = MockCoordinatorModelManager()
+        let hud = MockCoordinatorHUD()
+        let media = MockMedia()
+        let completed = Box<[LastDictationRecord]>([])
+
+        let coordinator = DictationCoordinator(
+            hotkeyService: hotkey,
+            audioCaptureService: audio,
+            speechEngine: speech,
+            textProcessingEngine: DeterministicTextProcessor(),
+            textInsertionService: inserter,
+            permissionsService: permissions,
+            modelManager: modelManager,
+            hudController: hud,
+            mediaPlaybackService: media,
+            vocabularyEntries: { [VocabularyEntry(spoken: "ex code", replacement: "Xcode", kind: .spelling)] },
+            voiceCommandsEnabled: { true },
+            onRecordCompleted: { completed.value.append($0) }
+        )
+
+        await speech.setNextResult(
+            TranscriptionResult(
+                text: "open ex code please",
+                audioDuration: 1.0,
+                inferenceDuration: 0.01,
+                rtfx: 100,
+                vadTrimmedDuration: 0.9,
+                speechDetected: true
+            )
+        )
+
+        coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let listening = await waitUntil {
+            if case .listening = coordinator.state { return true }
+            return false
+        }
+        XCTAssertTrue(listening)
+        let paused = await waitUntil { media.pauseCount == 1 }
+        XCTAssertTrue(paused)
+        XCTAssertEqual(inserter.captureElementCount, 1)
+        XCTAssertEqual(inserter.clearCount, 0)
+
+        coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let finished = await waitUntil { !completed.value.isEmpty && coordinator.state == .idle }
+        XCTAssertTrue(finished)
+        let resumed = await waitUntil { media.resumeCount == 1 }
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(inserter.clearCount, 1)
+        XCTAssertEqual(completed.value.first?.finalText, "Open Xcode please.")
+    }
+
+    func testLiveScratchThatErasesCommittedTextCleanly() async {
+        let hotkey = MockCoordinatorHotkeyService()
+        hotkey.triggerMode = .toggle
+        let audio = MockCoordinatorAudioCapture()
+        let speech = MockCoordinatorSpeechEngine()
+        let inserter = MockCoordinatorTextInserter()
+        inserter.liveTypingEnabled = true
+        let permissions = MockCoordinatorPermissions()
+        let modelManager = MockCoordinatorModelManager()
+        let hud = MockCoordinatorHUD()
+
+        let coordinator = DictationCoordinator(
+            hotkeyService: hotkey,
+            audioCaptureService: audio,
+            speechEngine: speech,
+            textProcessingEngine: DeterministicTextProcessor(),
+            textInsertionService: inserter,
+            permissionsService: permissions,
+            modelManager: modelManager,
+            hudController: hud,
+            liveStreamingInterval: .milliseconds(20),
+            voiceCommandsEnabled: { true }
+        )
+
+        await speech.setPartialResultsQueue([
+            TranscriptionResult(
+                text: "oops wrong line",
+                audioDuration: 0.3,
+                inferenceDuration: 0.01,
+                rtfx: 30,
+                vadTrimmedDuration: 0.3,
+                speechDetected: true
+            ),
+            TranscriptionResult(
+                text: "oops wrong line scratch that",
+                audioDuration: 0.6,
+                inferenceDuration: 0.01,
+                rtfx: 60,
+                vadTrimmedDuration: 0.6,
+                speechDetected: true
+            )
+        ])
+
+        audio.liveSamples = [Float](repeating: 0.1, count: 4_800)
+        coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let typedInitial = await waitUntil { inserter.simulatedCursorText == "Oops wrong line" }
+        XCTAssertTrue(typedInitial)
+
+        audio.liveSamples = [Float](repeating: 0.1, count: 9_600)
+        // "scratch that" deletes only the last word ("line"), keeping "Oops wrong".
+        let scratched = await waitUntil {
+            inserter.simulatedCursorText == "Oops wrong"
+                && hud.viewModel.liveTranscriptPreview == "Oops wrong"
+        }
+        XCTAssertTrue(scratched)
+
+        coordinator.cancelActiveDictation()
+        XCTAssertEqual(coordinator.state, .idle)
+    }
+
+    // MARK: - Phase 2 Integration Tests
+
+    func testAlwaysCopiesPermanentlyAfterPasteFinishAndOnCancel() async {
+        let hotkey = MockCoordinatorHotkeyService()
+        hotkey.triggerMode = .toggle
+        let audio = MockCoordinatorAudioCapture()
+        let speech = MockCoordinatorSpeechEngine()
+        let inserter = MockCoordinatorTextInserter()
+        inserter.permanentCopyResult = true
+        let permissions = MockCoordinatorPermissions()
+        let models = MockCoordinatorModelManager()
+        let hud = MockCoordinatorHUD()
+        let completed = Box<[LastDictationRecord]>([])
+
+        let coordinator = DictationCoordinator(
+            hotkeyService: hotkey,
+            audioCaptureService: audio,
+            speechEngine: speech,
+            textProcessingEngine: DeterministicTextProcessor(),
+            textInsertionService: inserter,
+            permissionsService: permissions,
+            modelManager: models,
+            hudController: hud,
+            onRecordCompleted: { completed.value.append($0) }
+        )
+
+        await speech.setNextResult(
+            TranscriptionResult(
+                text: "copy after paste",
+                audioDuration: 1.0,
+                inferenceDuration: 0.01,
+                rtfx: 100,
+                vadTrimmedDuration: 0.9,
+                speechDetected: true
+            )
+        )
+
+        coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let listening = await waitUntil {
+            if case .listening = coordinator.state { return true }
+            return false
+        }
+        XCTAssertTrue(listening)
+
+        coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let finished = await waitUntil { completed.value.count == 1 && coordinator.state == .idle }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(inserter.permanentCopiedTexts, ["Copy after paste."])
+        XCTAssertEqual(inserter.actionOrder, ["insert", "copyPermanent"])
+
+        // Cancel via Esc with valid audio also permanently copies.
+        coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let listening2 = await waitUntil {
+            if case .listening = coordinator.state { return true }
+            return false
+        }
+        XCTAssertTrue(listening2)
+        coordinator.handleHotkeyEvent(.cancelledByEscape(receivedAt: .now))
+        let finished2 = await waitUntil { completed.value.count == 2 && coordinator.state == .idle }
+        XCTAssertTrue(finished2)
+        XCTAssertEqual(inserter.permanentCopiedTexts, ["Copy after paste.", "Copy after paste."])
+    }
+
+    func testActiveTargetPIDSetOnStartAndClearedOnExit() async {
+        let h = makeHarness(triggerMode: .toggle)
+        XCTAssertNil(h.hotkey.activeTargetPID)
+
+        h.coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let listening = await waitUntil {
+            if case .listening = h.coordinator.state { return true }
+            return false
+        }
+        XCTAssertTrue(listening)
+        XCTAssertEqual(h.hotkey.activeTargetPID, h.inserter.capturedTarget.processIdentifier)
+
+        h.coordinator.cancelActiveDictation()
+        XCTAssertNil(h.hotkey.activeTargetPID)
+        XCTAssertEqual(h.coordinator.state, .idle)
+
+        h.coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let listening2 = await waitUntil {
+            if case .listening = h.coordinator.state { return true }
+            return false
+        }
+        XCTAssertTrue(listening2)
+        XCTAssertEqual(h.hotkey.activeTargetPID, h.inserter.capturedTarget.processIdentifier)
+
+        h.coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let finished = await waitUntil { !h.completedRecords.value.isEmpty && h.coordinator.state == .idle }
+        XCTAssertTrue(finished)
+        XCTAssertNil(h.hotkey.activeTargetPID)
+    }
+
+    func testManualKeyboardEditWithoutNewSpeechSkipsOverwriteAndHidesImmediately() async {
+        let h = makeHarness(
+            triggerMode: .toggle,
+            cleanupOptions: .default,
+            liveStreamingInterval: .milliseconds(20)
+        )
+        h.inserter.liveTypingEnabled = true
+        await h.speech.setPartialResultsQueue([
+            TranscriptionResult(
+                text: "hello world",
+                audioDuration: 0.3,
+                inferenceDuration: 0.01,
+                rtfx: 30,
+                vadTrimmedDuration: 0.3,
+                speechDetected: true
+            )
+        ])
+
+        h.audio.liveSamples = [Float](repeating: 0.1, count: 4_800)
+        h.audio.stopResult = .success(
+            FinalizedAudio(
+                samples: [Float](repeating: 0.1, count: 4_800),
+                sampleRate: 16_000,
+                channelCount: 1,
+                duration: 0.3,
+                rms: 0.1
+            )
+        )
+
+        h.coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let typed = await waitUntil { h.inserter.simulatedCursorText == "Hello world" }
+        XCTAssertTrue(typed)
+
+        // User hits Backspace manually.
+        h.inserter.simulatedCursorText = "Hello"
+        h.hotkey.onManualKeyboardEdit?()
+        XCTAssertEqual(h.hud.viewModel.liveTranscriptPreview, "")
+
+        let deltasBeforeStop = h.inserter.appliedDeltas.count
+        h.coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let returnedIdle = await waitUntil { h.coordinator.state == .idle && h.audio.stopAsyncCallCount == 1 }
+        XCTAssertTrue(returnedIdle)
+
+        let transcribeCalls = await h.speech.transcribeCallCount
+        XCTAssertEqual(transcribeCalls, 0)
+        XCTAssertEqual(h.inserter.appliedDeltas.count, deltasBeforeStop)
+        XCTAssertTrue(h.inserter.insertedTexts.isEmpty)
+        XCTAssertEqual(h.inserter.simulatedCursorText, "Hello")
+        XCTAssertEqual(h.hud.viewModel.phase, .hidden)
+    }
+
+    func testManualKeyboardEditWithNewSpeechAppendsOnlyNewAudio() async {
+        let h = makeHarness(
+            triggerMode: .toggle,
+            cleanupOptions: .default,
+            liveStreamingInterval: .milliseconds(20)
+        )
+        h.inserter.liveTypingEnabled = true
+        await h.speech.setPartialResultsQueue([
+            TranscriptionResult(
+                text: "initial draft",
+                audioDuration: 0.3,
+                inferenceDuration: 0.01,
+                rtfx: 30,
+                vadTrimmedDuration: 0.3,
+                speechDetected: true
+            )
+        ])
+        await h.speech.setNextResult(
+            TranscriptionResult(
+                text: "new sentence",
+                audioDuration: 1.0,
+                inferenceDuration: 0.02,
+                rtfx: 50,
+                vadTrimmedDuration: 0.9,
+                speechDetected: true
+            )
+        )
+
+        h.audio.liveSamples = [Float](repeating: 0.1, count: 4_800)
+        h.audio.stopResult = .success(
+            FinalizedAudio(
+                samples: [Float](repeating: 0.1, count: 20_800),
+                sampleRate: 16_000,
+                channelCount: 1,
+                duration: 1.3,
+                rms: 0.1
+            )
+        )
+
+        h.coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let typed = await waitUntil { h.inserter.simulatedCursorText == "Initial draft" }
+        XCTAssertTrue(typed)
+
+        // User edits field manually, then continues speaking 16,000 new samples.
+        h.inserter.simulatedCursorText = "Edited "
+        h.hotkey.onManualKeyboardEdit?()
+
+        h.coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let finished = await waitUntil { !h.completedRecords.value.isEmpty && h.coordinator.state == .idle }
+        XCTAssertTrue(finished)
+
+        let requests = await h.speech.transcribeRequests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?.samples.count, 16_000)
+        XCTAssertEqual(h.inserter.appliedDeltas.last?.eraseCount, 0)
+        XCTAssertEqual(h.inserter.appliedDeltas.last?.insertText, "New sentence.")
+        XCTAssertEqual(h.inserter.simulatedCursorText, "Edited New sentence.")
+    }
+
+    func testVerifyCommittedSpanFalseProtectsManualEditDuringLiveTick() async {
+        let h = makeHarness(
+            triggerMode: .toggle,
+            cleanupOptions: .default,
+            liveStreamingInterval: .milliseconds(20)
+        )
+        h.inserter.liveTypingEnabled = true
+        await h.speech.setPartialResultsQueue([
+            TranscriptionResult(
+                text: "first part",
+                audioDuration: 0.3,
+                inferenceDuration: 0.01,
+                rtfx: 30,
+                vadTrimmedDuration: 0.3,
+                speechDetected: true
+            ),
+            TranscriptionResult(
+                text: "first part revised",
+                audioDuration: 0.6,
+                inferenceDuration: 0.01,
+                rtfx: 60,
+                vadTrimmedDuration: 0.6,
+                speechDetected: true
+            )
+        ])
+
+        h.audio.liveSamples = [Float](repeating: 0.1, count: 4_800)
+        h.coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let typed = await waitUntil { h.inserter.simulatedCursorText == "First part" }
+        XCTAssertTrue(typed)
+
+        // Simulate external edit detected via AX span verification.
+        h.inserter.verifySpanResult = false
+        h.inserter.simulatedCursorText = "User changed"
+        h.audio.liveSamples = [Float](repeating: 0.1, count: 9_600)
+
+        let verified = await waitUntil { h.inserter.verifySpanCallCount >= 1 }
+        XCTAssertTrue(verified)
+        try? await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(h.inserter.appliedDeltas.count, 1)
+        XCTAssertEqual(h.inserter.simulatedCursorText, "User changed")
+        XCTAssertEqual(h.hud.viewModel.liveTranscriptPreview, "")
+
+        h.coordinator.cancelActiveDictation()
+    }
+
+    func testStopPhraseDuringLiveStreamingStripsPhraseAndAutoFinishes() async {
+        let h = makeHarness(
+            triggerMode: .toggle,
+            cleanupOptions: .default,
+            liveStreamingInterval: .milliseconds(20)
+        )
+        h.inserter.liveTypingEnabled = true
+        await h.speech.setPartialResultsQueue([
+            TranscriptionResult(
+                text: "send the update",
+                audioDuration: 0.5,
+                inferenceDuration: 0.01,
+                rtfx: 50,
+                vadTrimmedDuration: 0.5,
+                speechDetected: true
+            ),
+            TranscriptionResult(
+                text: "send the update that's it hush",
+                audioDuration: 0.9,
+                inferenceDuration: 0.01,
+                rtfx: 90,
+                vadTrimmedDuration: 0.9,
+                speechDetected: true
+            )
+        ])
+        await h.speech.setNextResult(
+            TranscriptionResult(
+                text: "send the update that's it hush",
+                audioDuration: 1.0,
+                inferenceDuration: 0.02,
+                rtfx: 50,
+                vadTrimmedDuration: 0.9,
+                speechDetected: true
+            )
+        )
+
+        h.audio.liveSamples = [Float](repeating: 0.1, count: 4_800)
+        h.coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let typedInitial = await waitUntil { h.inserter.simulatedCursorText == "Send the update" }
+        XCTAssertTrue(typedInitial)
+
+        h.audio.liveSamples = [Float](repeating: 0.1, count: 16_000)
+        let autoFinished = await waitUntil {
+            !h.completedRecords.value.isEmpty && h.coordinator.state == .idle
+        }
+        XCTAssertTrue(autoFinished)
+
+        XCTAssertEqual(h.inserter.simulatedCursorText, "Send the update.")
+        XCTAssertEqual(h.copiedTexts.value, ["Send the update."])
+        XCTAssertEqual(h.completedRecords.value.first?.finalText, "Send the update.")
+        XCTAssertFalse(h.hotkey.isDictationActive)
+    }
+
+    func testScratchThatClearingCommittedTextShowsScratchedAndRecordsOriginal() async {
+        var voiceCmdOptions = TextProcessingOptions.default
+        voiceCmdOptions.voiceCommandsEnabled = true
+
+        let hScratch = makeHarness(
+            triggerMode: .toggle,
+            cleanupOptions: voiceCmdOptions,
+            liveStreamingInterval: .milliseconds(20)
+        )
+        hScratch.inserter.liveTypingEnabled = true
+        await hScratch.speech.setPartialResultsQueue([
+            TranscriptionResult(
+                text: "oops",
+                audioDuration: 0.3,
+                inferenceDuration: 0.01,
+                rtfx: 30,
+                vadTrimmedDuration: 0.3,
+                speechDetected: true
+            )
+        ])
+        await hScratch.speech.setNextResult(
+            TranscriptionResult(
+                text: "oops scratch that",
+                audioDuration: 1.0,
+                inferenceDuration: 0.01,
+                rtfx: 100,
+                vadTrimmedDuration: 0.9,
+                speechDetected: true
+            )
+        )
+
+        hScratch.audio.liveSamples = [Float](repeating: 0.1, count: 4_800)
+        hScratch.coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let typed = await waitUntil { hScratch.inserter.simulatedCursorText == "Oops" }
+        XCTAssertTrue(typed)
+
+        hScratch.coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let scratched = await waitUntil { hScratch.coordinator.state == .idle && hScratch.inserter.simulatedCursorText.isEmpty }
+        XCTAssertTrue(scratched)
+        if case let .notice(title, _, style, _) = hScratch.hud.viewModel.phase {
+            XCTAssertEqual(title, "Scratched")
+            XCTAssertEqual(style, .info)
+        } else {
+            XCTFail("Expected Scratched notice, got \(hScratch.hud.viewModel.phase)")
+        }
+        XCTAssertEqual(hScratch.completedRecords.value.first?.rawText, "oops scratch that")
+        XCTAssertEqual(hScratch.completedRecords.value.first?.finalText, "")
+    }
+
+    func testWakeWordPausesOnStartAndResumesOnFinishOrCancel() async {
+        @MainActor
+        final class MockWakeWord: WakeWordListening {
+            var isEnabled: Bool = true
+            var wakePhrase: String = "Hey Hush"
+            var isListening: Bool = true
+            var isPausedForDictation: Bool = false
+            var usingBuiltInMicForBluetoothProtection: Bool = false
+            var preferBuiltInMicWhenBluetoothConnected: Bool = true
+            var statusError: String? = nil
+            var onWakePhraseDetected: (@MainActor () -> Void)?
+            var pauseCount = 0
+            var resumeCount = 0
+
+            func requestAuthorizationAndStart() async -> Bool { true }
+            func start() { isListening = true }
+            func pauseForDictation() {
+                pauseCount += 1
+                isPausedForDictation = true
+            }
+            func resumeAfterDictation() {
+                resumeCount += 1
+                isPausedForDictation = false
+            }
+            func stop() { isListening = false }
+        }
+
+        let hotkey = MockCoordinatorHotkeyService()
+        hotkey.triggerMode = .toggle
+        let audio = MockCoordinatorAudioCapture()
+        let speech = MockCoordinatorSpeechEngine()
+        let inserter = MockCoordinatorTextInserter()
+        let permissions = MockCoordinatorPermissions()
+        let models = MockCoordinatorModelManager()
+        let hud = MockCoordinatorHUD()
+        let wakeWord = MockWakeWord()
+        let completed = Box<[LastDictationRecord]>([])
+
+        let coordinator = DictationCoordinator(
+            hotkeyService: hotkey,
+            audioCaptureService: audio,
+            speechEngine: speech,
+            textProcessingEngine: DeterministicTextProcessor(),
+            textInsertionService: inserter,
+            permissionsService: permissions,
+            modelManager: models,
+            hudController: hud,
+            onRecordCompleted: { completed.value.append($0) },
+            wakeWordService: wakeWord,
+            wakeWordPhrase: { wakeWord.wakePhrase }
+        )
+
+        coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let listening = await waitUntil {
+            if case .listening = coordinator.state { return true }
+            return false
+        }
+        XCTAssertTrue(listening)
+        XCTAssertEqual(wakeWord.pauseCount, 1)
+        XCTAssertEqual(wakeWord.resumeCount, 0)
+
+        coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let finished = await waitUntil { completed.value.count == 1 && coordinator.state == .idle }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(wakeWord.resumeCount, 1)
+
+        // Also resumes after cancel.
+        coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let listening2 = await waitUntil {
+            if case .listening = coordinator.state { return true }
+            return false
+        }
+        XCTAssertTrue(listening2)
+        XCTAssertEqual(wakeWord.pauseCount, 2)
+        coordinator.cancelActiveDictation()
+        XCTAssertEqual(wakeWord.resumeCount, 2)
     }
 }
 

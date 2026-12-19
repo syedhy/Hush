@@ -3,8 +3,8 @@ import SwiftUI
 struct HistoryPlaceholderView: View {
     var appState: AppState? = nil
 
-    @State private var rawToggleKeys: Set<String> = []
     @State private var copiedRowKey: String?
+    @State private var rawVisibleRowKeys: Set<String> = []
 
     private var records: [LastDictationRecord] {
         appState?.recentDictations ?? []
@@ -12,209 +12,197 @@ struct HistoryPlaceholderView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                headerCard
+            VStack(alignment: .leading, spacing: 14) {
+                headerRow
 
                 if records.isEmpty {
-                    emptySessionCard
+                    emptyHistoryCard
                 } else {
-                    VStack(spacing: 14) {
+                    VStack(spacing: 12) {
                         ForEach(Array(records.enumerated()), id: \.offset) { index, record in
-                            recentDictationCard(record, rowKey: rowKey(for: record, index: index))
+                            recentDictationCard(
+                                record,
+                                rowKey: rowKey(for: record, index: index)
+                            )
                         }
                     }
                 }
-
-                privacyNoteCard
             }
             .padding(.horizontal, 24)
-            .padding(.top, 6)
+            .padding(.top, 8)
             .padding(.bottom, 26)
-            .frame(maxWidth: 860, alignment: .leading)
+            .frame(maxWidth: 920, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .scrollIndicators(.hidden)
         .navigationTitle("Recent")
     }
 
-    private var headerCard: some View {
-        DoodlePanel(background: DoodleTheme.Colors.surfaceBlue, padding: 18) {
-            HStack(alignment: .center, spacing: 14) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Recent Dictations")
-                        .font(.system(size: 19, weight: .black, design: .rounded))
-                        .foregroundStyle(DoodleTheme.Colors.ink)
-                        .lineLimit(1)
+    private var headerRow: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Recent")
+                    .font(.system(size: 22, weight: .black, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink)
+                    .lineLimit(1)
 
-                    Text(
-                        records.isEmpty
-                            ? "Your transcripts from this session appear here for quick copying."
-                            : "\(records.count) \(records.count == 1 ? "transcript" : "transcripts") saved in this session."
-                    )
+                Text("Saved privately on this Mac.")
                     .font(.system(size: 12.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.72))
-                    .fixedSize(horizontal: false, vertical: true)
-                }
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.62))
+            }
 
-                Spacer(minLength: 8)
+            Spacer(minLength: 8)
 
-                if !records.isEmpty {
-                    DoodleCompactButton(
-                        title: "Clear",
-                        symbol: "trash",
-                        accent: DoodleTheme.Colors.paperBright,
-                        height: 32
-                    ) {
-                        rawToggleKeys.removeAll()
-                        copiedRowKey = nil
-                        appState?.clearRecentDictations()
-                    }
+            if !records.isEmpty {
+                DoodleCompactButton(
+                    title: "Clear All",
+                    symbol: "trash",
+                    accent: DoodleTheme.Colors.paperWarm,
+                    height: 30
+                ) {
+                    copiedRowKey = nil
+                    rawVisibleRowKeys.removeAll()
+                    appState?.clearRecentDictations()
                 }
             }
         }
+        .padding(.horizontal, 2)
     }
 
     private func recentDictationCard(_ record: LastDictationRecord, rowKey: String) -> some View {
-        let hasCleanedDiff = record.rawText != record.finalText
-        let showingRaw = hasCleanedDiff && rawToggleKeys.contains(rowKey)
-        let displayedText = showingRaw ? record.rawText : record.finalText
         let isCopied = copiedRowKey == rowKey
+        let trimmedRaw = record.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFinal = record.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Only show "Show original" when words were actually deleted using "scratch that".
+        let usedScratchThat = VoiceCommandProcessor.containsScratchThat(trimmedRaw) && trimmedRaw != trimmedFinal
+        let showingRaw = usedScratchThat && rawVisibleRowKeys.contains(rowKey)
+        let displayedText = showingRaw ? record.rawText : record.finalText
+        let isEmptyFinal = !showingRaw && trimmedFinal.isEmpty
 
-        return DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 18) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    OutcomeBadge(outcome: record.outcome)
+        return DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 16) {
+            HStack(alignment: .top, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(formattedTimestamp(record.timestamp))
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.52))
+                            .lineLimit(1)
 
-                    Text(record.timestamp.formatted(date: .omitted, time: .shortened))
-                        .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.62))
-                        .lineLimit(1)
-
-                    if hasCleanedDiff {
-                        Button {
-                            if rawToggleKeys.contains(rowKey) {
-                                rawToggleKeys.remove(rowKey)
-                            } else {
-                                rawToggleKeys.insert(rowKey)
+                        if usedScratchThat {
+                            Button {
+                                if showingRaw {
+                                    rawVisibleRowKeys.remove(rowKey)
+                                } else {
+                                    rawVisibleRowKeys.insert(rowKey)
+                                }
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: showingRaw ? "sparkles" : "quote.opening")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                    Text(showingRaw ? "Show edited" : "Show original")
+                                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                                }
+                                .foregroundStyle(showingRaw ? HushTheme.brandAccent : DoodleTheme.Colors.ink.opacity(0.62))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    (showingRaw ? DoodleTheme.Colors.surfaceSage : DoodleTheme.Colors.paperWarm),
+                                    in: Capsule()
+                                )
                             }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text(showingRaw ? "Original" : "Cleaned")
-                                    .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(DoodleTheme.Colors.ink)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(
-                                showingRaw ? DoodleTheme.Colors.paperWarm : DoodleTheme.Colors.surfaceButter,
-                                in: Capsule()
-                            )
-                            .overlay(Capsule().stroke(DoodleTheme.Colors.ink.opacity(0.8), lineWidth: DoodleTheme.Stroke.thin))
+                            .buttonStyle(.plain)
+                            .help(showingRaw ? "Switch back to the final text" : "Show original spoken words including \"scratch that\"")
                         }
-                        .buttonStyle(DoodlePressStyle())
-                        .help("Switch between cleaned and original wording")
                     }
 
-                    Spacer(minLength: 8)
+                    if isEmptyFinal {
+                        Text("Cleared with \"scratch that\"")
+                            .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                            .italic()
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.45))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        ViewThatFits(in: .vertical) {
+                            Text(displayedText)
+                                .font(.system(size: 14.5, weight: .medium, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.ink)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
 
-                    if let appState {
-                        DoodleCompactButton(
-                            title: isCopied ? "Copied!" : "Copy",
-                            symbol: isCopied ? "checkmark" : "doc.on.doc",
-                            accent: isCopied ? DoodleTheme.Colors.mint : DoodleTheme.Colors.surfaceBlue,
-                            height: 30
-                        ) {
-                            if appState.copyTextToClipboard(displayedText) {
-                                copiedRowKey = rowKey
-                                Task { @MainActor in
-                                    try? await Task.sleep(for: .seconds(1.5))
-                                    if copiedRowKey == rowKey {
-                                        copiedRowKey = nil
-                                    }
+                            ScrollView(.vertical) {
+                                Text(displayedText)
+                                    .font(.system(size: 14.5, weight: .medium, design: .rounded))
+                                    .foregroundStyle(DoodleTheme.Colors.ink)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.trailing, 8)
+                            }
+                            .scrollIndicators(.visible)
+                        }
+                        .frame(maxHeight: 260)
+                    }
+                }
+
+                if let appState {
+                    DoodleCompactButton(
+                        title: isCopied ? "Copied!" : "Copy",
+                        symbol: isCopied ? "checkmark" : "doc.on.doc",
+                        accent: isCopied ? DoodleTheme.Colors.mint.opacity(0.45) : DoodleTheme.Colors.paperWarm,
+                        height: 30
+                    ) {
+                        if !displayedText.isEmpty && appState.copyTextToClipboard(displayedText) {
+                            copiedRowKey = rowKey
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(1.5))
+                                if copiedRowKey == rowKey {
+                                    copiedRowKey = nil
                                 }
                             }
                         }
                     }
-                }
-
-                Text(displayedText)
-                    .font(.system(size: 14, weight: .medium, design: .rounded))
-                    .foregroundStyle(DoodleTheme.Colors.ink)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(13)
-                    .background(DoodleTheme.Colors.paperWarm, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(DoodleTheme.Colors.ink.opacity(0.75), lineWidth: DoodleTheme.Stroke.thin)
-                    )
-            }
-        }
-    }
-
-    private var emptySessionCard: some View {
-        DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 22) {
-            HStack(spacing: 16) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(DoodleTheme.Colors.surfaceButter)
-                        .frame(width: 48, height: 48)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(DoodleTheme.Colors.ink.opacity(0.85), lineWidth: DoodleTheme.Stroke.thin)
-                        )
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(DoodleTheme.Colors.ink)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("No recent dictations yet")
-                        .font(.system(size: 16, weight: .bold, design: .rounded))
-                        .foregroundStyle(DoodleTheme.Colors.ink)
-                        .lineLimit(1)
-
-                    Text("Press ⌥Space anywhere to dictate. Your transcripts from this session will show up here so you can review or copy them anytime.")
-                        .font(.system(size: 13, weight: .medium, design: .rounded))
-                        .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.70))
-                        .fixedSize(horizontal: false, vertical: true)
+                    .disabled(displayedText.isEmpty)
                 }
             }
         }
     }
 
-    private var privacyNoteCard: some View {
-        DoodlePanel(background: DoodleTheme.Colors.surfaceSage, padding: 16) {
-            HStack(alignment: .center, spacing: 12) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 16, weight: .bold))
+    private var emptyHistoryCard: some View {
+        let shortcut = appState?.primaryHotkeyBinding.displayString ?? "⌥ Space"
+
+        return DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 28) {
+            VStack(spacing: 12) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 28, weight: .bold))
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.65))
+                    .frame(width: 56, height: 56)
+                    .background(DoodleTheme.Colors.surfaceButter, in: Circle())
+
+                Text("No recent dictations yet")
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
                     .foregroundStyle(DoodleTheme.Colors.ink)
-                    .frame(width: 36, height: 36)
-                    .background(DoodleTheme.Colors.paperBright, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(DoodleTheme.Colors.ink.opacity(0.82), lineWidth: DoodleTheme.Stroke.thin)
-                    )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Private & Temporary")
-                        .font(.system(size: 14.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(DoodleTheme.Colors.ink)
-                        .lineLimit(1)
-
-                    Text("Your voice stays in temporary memory while you speak and is discarded immediately after your text appears. Nothing is written to disk or sent online.")
-                        .font(.system(size: 12.5, weight: .medium, design: .rounded))
-                        .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.74))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text("Press \(shortcut) anywhere to dictate. Your recent transcripts will stay saved right here on your Mac.")
+                    .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.68))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 400)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
         }
     }
 
     private func rowKey(for record: LastDictationRecord, index: Int) -> String {
-        "\(index)-\(record.timestamp.timeIntervalSinceReferenceDate)"
+        "\(index)-\(record.timestamp.timeIntervalSince1970)-\(record.finalText.prefix(24))"
+    }
+
+    private func formattedTimestamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateStyle = Calendar.current.isDateInToday(date) ? .none : .short
+        formatter.timeStyle = .short
+        let prefix = Calendar.current.isDateInToday(date) ? "Today, " : ""
+        return prefix + formatter.string(from: date)
     }
 }

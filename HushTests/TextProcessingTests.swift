@@ -549,6 +549,176 @@ final class TextProcessingTests: XCTestCase {
         XCTAssertEqual(rawResult.processedText, rawInput)
         XCTAssertFalse(rawResult.didApplyCleanup)
     }
+
+    // MARK: - Custom Vocabulary & Snippets
+
+    func testVocabularyStorePersistsAtomicallyAsISO8601JSON() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HushVocabTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("vocabulary.json")
+
+        let entries = [
+            VocabularyEntry(spoken: "dora emon", replacement: "Doraemon", kind: .spelling),
+            VocabularyEntry(spoken: "my email", replacement: "hyder@example.com", kind: .snippet),
+            VocabularyEntry(spoken: "old trigger", replacement: "Ignored", kind: .snippet, isEnabled: false)
+        ]
+
+        let writer = VocabularyStore(fileURL: fileURL)
+        XCTAssertTrue(writer.save(entries))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        let rawJSON = try String(contentsOf: fileURL, encoding: .utf8)
+        XCTAssertTrue(rawJSON.contains("\"updatedAt\""))
+        XCTAssertTrue(rawJSON.contains("Z\"")) // ISO8601 UTC timestamp marker
+
+        let reader = VocabularyStore(fileURL: fileURL)
+        XCTAssertEqual(reader.load(), entries)
+        XCTAssertEqual(reader.currentEntries(), entries)
+
+        reader.clear()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertEqual(reader.load(), [])
+    }
+
+    func testVocabularyReplacementLongestMatchCaseInsensitiveAndWordBoundaries() {
+        let entries = [
+            VocabularyEntry(spoken: "my email", replacement: "hyder@example.com", kind: .snippet),
+            VocabularyEntry(spoken: "my work email", replacement: "work@company.com", kind: .snippet),
+            VocabularyEntry(spoken: "parakeet", replacement: "Parakeet", kind: .spelling),
+            VocabularyEntry(spoken: "cat", replacement: "CAT", kind: .spelling),
+            VocabularyEntry(spoken: "hyder", replacement: "Hyder", kind: .spelling, isEnabled: false),
+            VocabularyEntry(spoken: "chain a", replacement: "chain b", kind: .snippet),
+            VocabularyEntry(spoken: "chain b", replacement: "SHOULD_NOT_CHAIN", kind: .snippet)
+        ]
+
+        let result = VocabularyStore.apply(
+            to: "Send to MY WORK EMAIL and my email, plus parakeet. The scatter category is not a cat! Say hyder and chain a.",
+            entries: entries
+        )
+
+        XCTAssertEqual(
+            result,
+            "Send to work@company.com and hyder@example.com, plus Parakeet. The scatter category is not a CAT! Say hyder and chain b."
+        )
+    }
+
+    func testVocabularyRelevantHintsUsesFuzzyAndPhoneticMatchingAndCapsCount() {
+        let entries = [
+            VocabularyEntry(spoken: "Hyder", replacement: "Hyder", kind: .spelling),
+            VocabularyEntry(spoken: "Doraemon", replacement: "Doraemon", kind: .spelling),
+            VocabularyEntry(spoken: "Parakeet", replacement: "Parakeet", kind: .spelling),
+            VocabularyEntry(spoken: "Naruto", replacement: "Naruto", kind: .spelling),
+            VocabularyEntry(spoken: "Kubernetes", replacement: "Kubernetes", kind: .spelling),
+            VocabularyEntry(spoken: "my email", replacement: "hyder@example.com", kind: .snippet),
+            VocabularyEntry(spoken: "UnrelatedTerm", replacement: "Xyzzyplugh", kind: .spelling),
+            VocabularyEntry(spoken: "DisabledBrand", replacement: "DisabledBrand", kind: .spelling, isEnabled: false)
+        ]
+
+        let hints = VocabularyStore.relevantHints(
+            for: "i talked to hider about para keet, dora emon, and naroo toe using kuber netes",
+            in: entries,
+            maxCount: 12
+        )
+        let names = Set(hints.map(\.replacement))
+        XCTAssertTrue(names.contains("Hyder"))
+        XCTAssertTrue(names.contains("Doraemon"))
+        XCTAssertTrue(names.contains("Parakeet"))
+        XCTAssertTrue(names.contains("Naruto"))
+        XCTAssertTrue(names.contains("Kubernetes"))
+        XCTAssertFalse(names.contains("hyder@example.com"))
+        XCTAssertFalse(names.contains("Xyzzyplugh"))
+        XCTAssertFalse(names.contains("DisabledBrand"))
+
+        let capped = VocabularyStore.relevantHints(
+            for: "hider para keet dora emon naroo toe kuber netes",
+            in: entries,
+            maxCount: 2
+        )
+        XCTAssertEqual(capped.count, 2)
+    }
+
+    func testDeterministicPipelineAppliesVocabularyEntriesAndRespectsBackwardsCompatibility() throws {
+        var options = TextProcessingOptions.default
+        options.vocabularyEntries = [
+            VocabularyEntry(spoken: "my email", replacement: "hyder@example.com", kind: .snippet),
+            VocabularyEntry(spoken: "k8s", replacement: "Kubernetes", kind: .spelling)
+        ]
+
+        let result = try processor.process("um send k8s logs to my email", options: options)
+        XCTAssertEqual(result.processedText, "Send Kubernetes logs to hyder@example.com")
+        XCTAssertEqual(result.removedFillerCount, 1)
+
+        // Ensure legacy JSON without new fields still decodes safely.
+        let legacyJSON = """
+        {
+          "isEnabled": true,
+          "removeFillers": true,
+          "normalizePunctuation": true,
+          "capitalizeSentences": true
+        }
+        """
+        let decoded = try JSONDecoder().decode(TextProcessingOptions.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.vocabularyEntries, [])
+        XCTAssertFalse(decoded.voiceCommandsEnabled)
+        XCTAssertFalse(decoded.useContextualAI)
+    }
+
+    // MARK: - Voice Editing Commands
+
+    func testVoiceCommandProcessorOnlySupportsScratchThatDeletingLastWord() {
+        let commands = VoiceCommandProcessor()
+        XCTAssertEqual(VoiceCommand.allCases, [.scratchThat])
+
+        let waitScratch = commands.process("wait scratch that")
+        XCTAssertEqual(waitScratch.text, "")
+        XCTAssertEqual(waitScratch.appliedCommands, [.scratchThat])
+        XCTAssertTrue(waitScratch.didScratch)
+
+        let secondSentence = commands.process("First sentence. Second sentence scratch that")
+        XCTAssertEqual(secondSentence.text, "First sentence. Second")
+        XCTAssertTrue(secondSentence.didScratch)
+
+        let punctuatedSecond = commands.process("First sentence. Second sentence, scratch that.")
+        XCTAssertEqual(punctuatedSecond.text, "First sentence. Second")
+        XCTAssertTrue(punctuatedSecond.didScratch)
+
+        let midStream = commands.process("First sentence. Wrong thought scratch that Right thought.")
+        XCTAssertEqual(midStream.text, "First sentence. Wrong Right thought.")
+        XCTAssertTrue(midStream.didScratch)
+
+        // All other previously supported voice commands must remain plain text untouched.
+        XCTAssertEqual(commands.process("hello new line world").text, "hello new line world")
+        XCTAssertEqual(commands.process("hello new paragraph world").text, "hello new paragraph world")
+        XCTAssertEqual(commands.process("hello period").text, "hello period")
+        XCTAssertEqual(commands.process("hello comma world").text, "hello comma world")
+        XCTAssertEqual(commands.process("hello delete last word").text, "hello delete last word")
+        XCTAssertEqual(commands.process("hello start over").text, "hello start over")
+        XCTAssertEqual(commands.process("hello clear all").text, "hello clear all")
+        XCTAssertEqual(commands.process("hello undo").text, "hello undo")
+        XCTAssertEqual(commands.process("don't scratch that itch").text, "don't scratch that itch")
+        XCTAssertTrue(VoiceCommandProcessor.containsScratchThat("hello Scratch That"))
+        XCTAssertFalse(VoiceCommandProcessor.containsScratchThat("hello world"))
+    }
+
+    func testStripTrailingStopPhraseStrictThatsItHush() {
+        let s1 = VoiceCommandProcessor.stripTrailingStopPhrase(from: "Send the update, that's it hush.")
+        XCTAssertTrue(s1.didTriggerStop)
+        XCTAssertEqual(s1.text, "Send the update")
+
+        let s2 = VoiceCommandProcessor.stripTrailingStopPhrase(from: "Meeting notes thats it hush")
+        XCTAssertTrue(s2.didTriggerStop)
+        XCTAssertEqual(s2.text, "Meeting notes")
+
+        let s3 = VoiceCommandProcessor.stripTrailingStopPhrase(from: "that's it hush!")
+        XCTAssertTrue(s3.didTriggerStop)
+        XCTAssertEqual(s3.text, "")
+
+        // Non-predefined stop phrases must NOT trigger stop or strip words.
+        let s4 = VoiceCommandProcessor.stripTrailingStopPhrase(from: "Let me finish the report stop hush")
+        XCTAssertFalse(s4.didTriggerStop)
+        XCTAssertEqual(s4.text, "Let me finish the report stop hush")
+    }
 }
 
 private actor PromptCapture {

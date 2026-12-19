@@ -1,3 +1,5 @@
+import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 
 struct SettingsPlaceholderView: View {
@@ -9,17 +11,20 @@ struct SettingsPlaceholderView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    preferencesCard
-                    microphoneAndShortcutCard
+                    writingAndSoundCard
 
                     if let appState {
+                        KeyboardShortcutsSettingsCard(appState: appState)
+                        HandsFreeWakeWordCard(appState: appState)
+                        BackgroundAndStartupCard(appState: appState)
+                        DictionaryAndSnippetsCard(appState: appState)
                         PermissionsReadinessCard(appState: appState)
                     }
                 }
                 .padding(.horizontal, 24)
-                .padding(.top, 6)
+                .padding(.top, 8)
                 .padding(.bottom, 26)
-                .frame(maxWidth: 860, alignment: .leading)
+                .frame(maxWidth: 920, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
             .scrollIndicators(.hidden)
@@ -29,11 +34,11 @@ struct SettingsPlaceholderView: View {
         .frame(minWidth: 520, minHeight: 400)
     }
 
-    // MARK: - Plain-English Dictation & Sound Preferences
+    // MARK: - Writing & Sound Card
 
-    private var preferencesCard: some View {
+    private var writingAndSoundCard: some View {
         DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 20) {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 15, weight: .bold))
@@ -45,9 +50,8 @@ struct SettingsPlaceholderView: View {
                         .lineLimit(1)
 
                     Spacer()
-
-                    StatusPill(label: "Private on Mac", color: DoodleTheme.Colors.mint)
                 }
+                .padding(.bottom, 4)
 
                 if let appState {
                     ActiveSettingsRows(appState: appState)
@@ -61,126 +65,1256 @@ struct SettingsPlaceholderView: View {
                             .font(.system(size: 12, weight: .medium, design: .rounded))
                             .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.65))
                     }
-                    .padding(14)
-                    .background(DoodleTheme.Colors.paperWarm, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(DoodleTheme.Colors.ink.opacity(0.78), lineWidth: DoodleTheme.Stroke.thin)
-                    )
+                    .padding(.vertical, 8)
                 }
             }
-        }
-    }
-
-    // MARK: - Microphone & Shortcut Card
-
-    private var microphoneAndShortcutCard: some View {
-        DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 20) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Image(systemName: "mic.and.signal.meter.fill")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(DoodleTheme.Colors.blue)
-
-                    Text("Microphone & Shortcut")
-                        .font(.system(size: 17, weight: .bold, design: .rounded))
-                        .foregroundStyle(DoodleTheme.Colors.ink)
-                        .lineLimit(1)
-
-                    Spacer()
-                }
-
-                if let appState {
-                    MicrophoneSelectorRow(appState: appState)
-                }
-
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        shortcutDescription
-                        Spacer(minLength: 10)
-                        shortcutBadges
-                    }
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        shortcutDescription
-                        shortcutBadges
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-                .background(DoodleTheme.Colors.paperWarm, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(DoodleTheme.Colors.ink.opacity(0.78), lineWidth: DoodleTheme.Stroke.thin)
-                )
-            }
-        }
-    }
-
-    private var shortcutDescription: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("Keyboard Shortcut")
-                .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                .foregroundStyle(DoodleTheme.Colors.ink)
-                .lineLimit(1)
-
-            Text("Press ⌥Space to start talking, and press ⌥Space again to finish. Press Esc to cancel and copy.")
-                .font(.system(size: 12, weight: .medium, design: .rounded))
-                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.68))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var shortcutBadges: some View {
-        HStack(spacing: 8) {
-            ShortcutKeycapsView(
-                trigger: appState?.hotkeyService.trigger ?? .optionSpace,
-                fontSize: 11.5,
-                height: 25
-            )
-            KeycapView(symbol: "Esc", fontSize: 11.5, horizontalPadding: 9, height: 25)
         }
     }
 }
+
+// MARK: - Writing & Sound Toggle Rows (Unified Brand Accent)
 
 private struct ActiveSettingsRows: View {
     @Bindable var appState: AppState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
             DoodleToggleRow(
-                title: "Smart Formatting",
+                title: "Clean up punctuation & grammar",
                 subtitle: "Adds punctuation and capitalizes sentences automatically.",
                 isOn: $appState.isCleanupEnabled,
-                accent: DoodleTheme.Colors.mint
+                accent: HushTheme.brandAccent
             )
 
+            DoodleRowDivider()
+
             DoodleToggleRow(
-                title: "Context Correction",
+                title: "Remove filler words",
+                subtitle: "Cleans up hesitations like “um” and “uh” while speaking.",
+                isOn: $appState.removeFillerWords,
+                accent: HushTheme.brandAccent,
+                isDisabled: !appState.isCleanupEnabled
+            )
+
+            DoodleRowDivider()
+
+            DoodleToggleRow(
+                title: "Context correction",
                 subtitle: appState.isContextualAIAvailable
                     ? "Uses Apple Intelligence on your Mac to polish names and phrasing."
                     : "Requires Apple Intelligence enabled on your Mac.",
                 badgeText: appState.isContextualAIAvailable ? "Available" : "Unavailable",
                 badgeColor: appState.isContextualAIAvailable ? DoodleTheme.Colors.mint : DoodleTheme.Colors.gray,
                 isOn: $appState.isContextualAIEnabled,
-                accent: DoodleTheme.Colors.yellow,
+                accent: HushTheme.brandAccent,
                 isDisabled: !appState.isCleanupEnabled || !appState.isContextualAIAvailable
             )
 
-            DoodleToggleRow(
-                title: "Remove Filler Words",
-                subtitle: "Cleans up hesitations like “um” and “uh” while speaking.",
-                isOn: $appState.removeFillerWords,
-                accent: DoodleTheme.Colors.blue,
-                isDisabled: !appState.isCleanupEnabled
-            )
+            DoodleRowDivider()
 
             DoodleToggleRow(
-                title: "Sound Effects",
+                title: "Voice editing commands",
+                subtitle: "Say \"scratch that\" to delete the last word.",
+                isOn: $appState.voiceCommandsEnabled,
+                accent: HushTheme.brandAccent
+            )
+
+            DoodleRowDivider()
+
+            DoodleToggleRow(
+                title: "Sound effects",
                 subtitle: "Plays soft chimes when listening starts, finishes, or copies.",
                 isOn: $appState.isSoundEffectsEnabled,
-                accent: DoodleTheme.Colors.coral
+                accent: HushTheme.brandAccent
             )
+        }
+    }
+}
+
+// MARK: - Keyboard Shortcuts Card (Strictly Separate Rows)
+
+private enum ShortcutRecordTarget: Equatable {
+    case primary
+}
+
+@MainActor
+private final class KeyDownMonitorController {
+    private var monitor: Any?
+
+    func start(
+        onCapture: @escaping @MainActor (HotkeyBinding) -> Void,
+        onCancel: @escaping @MainActor () -> Void
+    ) {
+        stop()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let keyCode = event.keyCode
+            let modifiers = HotkeyModifiers.from(event.modifierFlags)
+            MainActor.assumeIsolated {
+                if keyCode == UInt16(kVK_Escape) {
+                    onCancel()
+                } else {
+                    onCapture(HotkeyBinding(keyCode: keyCode, modifiers: modifiers))
+                }
+            }
+            return nil
+        }
+    }
+
+    func stop() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+}
+
+private struct KeyboardShortcutsSettingsCard: View {
+    @Bindable var appState: AppState
+
+    @State private var recordingTarget: ShortcutRecordTarget?
+    @State private var monitorController = KeyDownMonitorController()
+
+    var body: some View {
+        DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 20) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Image(systemName: "keyboard.fill")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(DoodleTheme.Colors.blue)
+
+                    Text("Keyboard Shortcuts")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+                        .lineLimit(1)
+
+                    Spacer()
+                }
+                .padding(.bottom, 4)
+
+                // Row 1: Start / Finish
+                primaryShortcutRow
+
+                DoodleRowDivider()
+
+                // Row 2: Cancel & Copy (its own clear row)
+                cancelAndCopyShortcutRow
+            }
+        }
+        .onDisappear {
+            stopRecording()
+        }
+    }
+
+    private var primaryShortcutRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    primaryShortcutDescription
+                    Spacer(minLength: 10)
+                    primaryShortcutControls
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    primaryShortcutDescription
+                    primaryShortcutControls
+                }
+            }
+
+            if let message = appState.hotkeyValidationMessage {
+                Text(message)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.coral)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 8)
+    }
+
+    private var primaryShortcutDescription: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Start / Finish")
+                .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                .foregroundStyle(DoodleTheme.Colors.ink)
+                .lineLimit(1)
+
+            Text("Press once to start listening, and press again to finish.")
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var primaryShortcutControls: some View {
+        HStack(spacing: 8) {
+            if recordingTarget == .primary {
+                recordingBadge
+            } else {
+                ShortcutPartsKeycapsView(
+                    parts: appState.primaryHotkeyBinding.displayParts,
+                    fontSize: 12,
+                    height: 26
+                )
+            }
+
+            DoodleCompactButton(
+                title: recordingTarget == .primary ? "Cancel" : "Record",
+                accent: recordingTarget == .primary ? DoodleTheme.Colors.surfaceButter : DoodleTheme.Colors.yellow,
+                height: 29
+            ) {
+                if recordingTarget == .primary {
+                    stopRecording()
+                } else {
+                    beginRecording(.primary)
+                }
+            }
+
+            DoodleCompactButton(
+                title: "Reset",
+                accent: DoodleTheme.Colors.paperWarm,
+                height: 29
+            ) {
+                stopRecording()
+                appState.resetPrimaryHotkey()
+            }
+            .disabled(appState.primaryHotkeyBinding == .defaultPrimary && appState.hotkeyValidationMessage == nil)
+            .opacity((appState.primaryHotkeyBinding == .defaultPrimary && appState.hotkeyValidationMessage == nil) ? 0.5 : 1.0)
+        }
+    }
+
+    private var cancelAndCopyShortcutRow: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Cancel & Copy")
+                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink)
+                    .lineLimit(1)
+
+                Text("Erases live text and copies what you said")
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 10)
+
+            KeycapView(symbol: "Esc", fontSize: 12, horizontalPadding: 10, height: 26)
+        }
+        .padding(.vertical, 8)
+    }
+
+    private var recordingBadge: some View {
+        Text("Press keys…")
+            .font(.system(size: 11.5, weight: .bold, design: .rounded))
+            .foregroundStyle(DoodleTheme.Colors.ink)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(DoodleTheme.Colors.surfaceButter, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(DoodleTheme.Colors.orange, lineWidth: 1.5)
+            )
+    }
+
+    private func beginRecording(_ target: ShortcutRecordTarget) {
+        recordingTarget = target
+        monitorController.start(
+            onCapture: { binding in
+                if target == .primary {
+                    _ = appState.updatePrimaryHotkey(binding)
+                }
+                stopRecording()
+            },
+            onCancel: {
+                stopRecording()
+            }
+        )
+    }
+
+    private func stopRecording() {
+        monitorController.stop()
+        recordingTarget = nil
+    }
+}
+
+// MARK: - Hands-Free Wake Word Card (Opt-In)
+
+private struct HandsFreeWakeWordCard: View {
+    @Bindable var appState: AppState
+
+    @State private var phraseDraft = ""
+    @FocusState private var isPhraseFieldFocused: Bool
+
+    private var wakeWordEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { appState.wakeWordEnabled },
+            set: { newValue in
+                Task {
+                    await appState.setWakeWordEnabled(newValue)
+                }
+            }
+        )
+    }
+
+    private var trimmedDraft: String {
+        phraseDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var hasUnsavedPhraseChange: Bool {
+        let candidate = trimmedDraft.isEmpty ? WakeWordService.defaultWakePhrase : trimmedDraft
+        return candidate != appState.wakeWordPhrase
+    }
+
+    private var stopPhraseStem: String {
+        let source = trimmedDraft.isEmpty ? appState.wakeWordPhrase : trimmedDraft
+        let words = source
+            .split(whereSeparator: { $0.isWhitespace || $0.isPunctuation })
+            .map { $0.lowercased() }
+        return words.last.flatMap { $0.isEmpty ? nil : $0 } ?? "hush"
+    }
+
+    var body: some View {
+        DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 20) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Image(systemName: "waveform.and.mic")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(HushTheme.brandAccent)
+
+                    Text("Hands-Free")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 8)
+
+                    if appState.wakeWordIsListening {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(HushTheme.brandAccent)
+                                .frame(width: 7, height: 7)
+                            Text("Listening locally")
+                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.84))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(DoodleTheme.Colors.surfaceSage, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(HushTheme.brandAccent.opacity(0.45), lineWidth: DoodleTheme.Stroke.hairline)
+                        )
+                    }
+                }
+                .padding(.bottom, 4)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    DoodleToggleRow(
+                        title: "Wake word listening",
+                        subtitle: "When enabled, Hush keeps the microphone listening in the background for your wake phrase (macOS will show the orange mic indicator).",
+                        isOn: wakeWordEnabledBinding,
+                        accent: HushTheme.brandAccent
+                    )
+
+                    if appState.wakeWordUsingBuiltInMic {
+                        HStack(spacing: 6) {
+                            Image(systemName: "laptopcomputer")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.6))
+                            Text("Using MacBook mic to protect Bluetooth audio")
+                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.68))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(DoodleTheme.Colors.paperWarm.opacity(0.7), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    if let error = appState.wakeWordStatusError {
+                        HStack(alignment: .top, spacing: 7) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundStyle(DoodleTheme.Colors.coral)
+                                .padding(.top, 1)
+                            Text(error)
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.coral)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DoodleTheme.Colors.surfaceCoral, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                }
+
+                DoodleRowDivider()
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Start trigger")
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink)
+                        Text("Starts dictation automatically when heard.")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
+                    }
+                    Spacer(minLength: 10)
+                    Text("“Hey Hush”")
+                        .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(DoodleTheme.Colors.paperWarm, in: Capsule())
+                }
+                .padding(.vertical, 6)
+
+                DoodleRowDivider()
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Stop trigger")
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink)
+                        Text("Stripped automatically from the final transcript.")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
+                    }
+                    Spacer(minLength: 10)
+                    Text("“That's it Hush”")
+                        .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(DoodleTheme.Colors.paperWarm, in: Capsule())
+                }
+                .padding(.vertical, 6)
+            }
+        }
+    }
+}
+
+// MARK: - Background & Startup Card
+
+private struct BackgroundAndStartupCard: View {
+    @Bindable var appState: AppState
+
+    private var openAtLoginBinding: Binding<Bool> {
+        Binding(
+            get: { appState.openAtLogin },
+            set: { newValue in
+                _ = appState.setOpenAtLogin(newValue)
+            }
+        )
+    }
+
+    var body: some View {
+        DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 20) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Image(systemName: "power.circle.fill")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(HushTheme.brandAccent)
+
+                    Text("Background & Startup")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+                        .lineLimit(1)
+
+                    Spacer()
+                }
+                .padding(.bottom, 4)
+
+                DoodleToggleRow(
+                    title: "Keep Running in Menu Bar",
+                    subtitle: "Closing or quitting keeps Hush ready; use the menu bar's Quit Hush to exit completely.",
+                    isOn: $appState.keepRunningInMenuBar,
+                    accent: HushTheme.brandAccent
+                )
+
+                DoodleRowDivider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    DoodleToggleRow(
+                        title: "Open at Login",
+                        subtitle: appState.loginItemStatusDescription,
+                        isOn: openAtLoginBinding,
+                        accent: HushTheme.brandAccent
+                    )
+
+                    if appState.loginItemNeedsApproval {
+                        HStack(spacing: 10) {
+                            Text("macOS needs your approval in System Settings to start Hush automatically.")
+                                .font(.system(size: 12, weight: .medium, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.75))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 6)
+                            DoodleCompactButton(
+                                title: "Open System Settings",
+                                accent: DoodleTheme.Colors.yellow,
+                                height: 28
+                            ) {
+                                appState.openLoginItemsSettings()
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(DoodleTheme.Colors.surfaceButter, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+
+                    if let error = appState.loginItemError {
+                        Text(error)
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.coral)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                DoodleRowDivider()
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Floating Pill Position")
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink)
+                            .lineLimit(1)
+
+                        Text("Moves the floating listening pill back to its default spot on your screen.")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 10)
+
+                    DoodleCompactButton(
+                        title: "Reset Position",
+                        accent: DoodleTheme.Colors.paperWarm,
+                        height: 30
+                    ) {
+                        appState.resetPillPosition()
+                    }
+                }
+                .padding(.vertical, 8)
+            }
+        }
+    }
+}
+
+// MARK: - Dictionary & Snippets Card
+
+private enum VocabularyFilterKind: String, CaseIterable, Identifiable {
+    case all
+    case spelling
+    case snippet
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .all:
+            return "All"
+        case .spelling:
+            return "Spelling"
+        case .snippet:
+            return "Snippet"
+        }
+    }
+
+    func matches(_ entry: VocabularyEntry) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .spelling:
+            return entry.kind == .spelling
+        case .snippet:
+            return entry.kind == .snippet
+        }
+    }
+}
+
+private func vocabularyCountLabel(_ count: Int) -> String {
+    count == 1 ? "1 entry" : "\(count) entries"
+}
+
+private struct DictionaryAndSnippetsCard: View {
+    @Bindable var appState: AppState
+
+    @State private var spokenInput = ""
+    @State private var replacementInput = ""
+    @State private var selectedKind: VocabularyKind = .spelling
+    @State private var searchQuery = ""
+    @State private var filterKind: VocabularyFilterKind = .all
+    @State private var editingEntry: VocabularyEntry?
+    @State private var isShowingManageAllSheet = false
+
+    var body: some View {
+        DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 20) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: "text.book.closed.fill")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(DoodleTheme.Colors.orange)
+
+                    Text("Dictionary & Snippets")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+                        .lineLimit(1)
+
+                    if !appState.vocabularyEntries.isEmpty {
+                        Text(vocabularyCountLabel(appState.vocabularyEntries.count))
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.68))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(DoodleTheme.Colors.paperWarm, in: Capsule())
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if appState.vocabularyEntries.count > 6 {
+                        DoodleCompactButton(
+                            title: "Manage All",
+                            symbol: "arrow.up.left.and.arrow.down.right",
+                            accent: DoodleTheme.Colors.paperWarm,
+                            height: 28
+                        ) {
+                            isShowingManageAllSheet = true
+                        }
+                    }
+                }
+
+                Text("Fix names and technical terms, or expand short spoken phrases into full text.")
+                    .font(.system(size: 12.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.66))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VocabularyManagerContent(
+                    appState: appState,
+                    spokenInput: $spokenInput,
+                    replacementInput: $replacementInput,
+                    selectedKind: $selectedKind,
+                    searchQuery: $searchQuery,
+                    filterKind: $filterKind,
+                    editingEntry: $editingEntry,
+                    fillsSheetHeight: false
+                )
+            }
+        }
+        .sheet(item: $editingEntry) { entry in
+            VocabularyEditorSheet(entry: entry) { updated in
+                appState.updateVocabularyEntry(updated)
+            }
+        }
+        .sheet(isPresented: $isShowingManageAllSheet) {
+            ManageVocabularySheet(appState: appState)
+        }
+    }
+}
+
+private struct VocabularyManagerContent: View {
+    @Bindable var appState: AppState
+
+    @Binding var spokenInput: String
+    @Binding var replacementInput: String
+    @Binding var selectedKind: VocabularyKind
+    @Binding var searchQuery: String
+    @Binding var filterKind: VocabularyFilterKind
+    @Binding var editingEntry: VocabularyEntry?
+    var fillsSheetHeight: Bool
+
+    private var canAddEntry: Bool {
+        !spokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !replacementInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var isFiltering: Bool {
+        filterKind != .all || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var filteredEntries: [VocabularyEntry] {
+        let needle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return appState.vocabularyEntries.filter { entry in
+            guard filterKind.matches(entry) else { return false }
+            guard !needle.isEmpty else { return true }
+            return entry.spoken.localizedCaseInsensitiveContains(needle) ||
+                entry.replacement.localizedCaseInsensitiveContains(needle)
+        }
+    }
+
+    private var countSummary: String {
+        let total = appState.vocabularyEntries.count
+        let shown = filteredEntries.count
+        if isFiltering {
+            return "\(shown) of \(vocabularyCountLabel(total))"
+        }
+        return vocabularyCountLabel(total)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Inline Add form (wraps gracefully on narrow windows)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    spokenField
+                    Text("→")
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.45))
+                    replacementField
+                    kindPicker
+                    addButton
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        spokenField
+                        Text("→")
+                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.45))
+                        replacementField
+                    }
+                    HStack(spacing: 8) {
+                        kindPicker
+                        Spacer()
+                        addButton
+                    }
+                }
+            }
+
+            if !appState.vocabularyEntries.isEmpty {
+                searchAndFilterBar
+            }
+
+            DoodleRowDivider()
+
+            entriesListBody
+        }
+    }
+
+    private var searchAndFilterBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                searchField
+                filterChips
+                Spacer(minLength: 4)
+                countCaption
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                searchField
+                HStack(spacing: 6) {
+                    filterChips
+                    Spacer(minLength: 4)
+                    countCaption
+                }
+            }
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.45))
+
+            TextField("Search entries…", text: $searchQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5, weight: .medium, design: .rounded))
+                .foregroundStyle(DoodleTheme.Colors.ink)
+
+            if !searchQuery.isEmpty {
+                Button {
+                    searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.4))
+                }
+                .buttonStyle(.plain)
+                .help("Clear search")
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .frame(minWidth: 165)
+        .background(DoodleTheme.Colors.paperWarm.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(HushTheme.hairline, lineWidth: DoodleTheme.Stroke.hairline)
+        )
+    }
+
+    private var filterChips: some View {
+        HStack(spacing: 5) {
+            ForEach(VocabularyFilterKind.allCases) { kind in
+                let isSelected = filterKind == kind
+                Button {
+                    filterKind = kind
+                } label: {
+                    Text(kind.displayName)
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundStyle(isSelected ? DoodleTheme.Colors.ink : DoodleTheme.Colors.ink.opacity(0.68))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            isSelected ? DoodleTheme.Colors.surfaceSage : DoodleTheme.Colors.paperWarm.opacity(0.55),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(
+                                    isSelected ? HushTheme.brandAccent : HushTheme.hairline,
+                                    lineWidth: isSelected ? DoodleTheme.Stroke.thin : DoodleTheme.Stroke.hairline
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            }
+        }
+    }
+
+    private var countCaption: some View {
+        Text(countSummary)
+            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.54))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    @ViewBuilder
+    private var entriesListBody: some View {
+        if appState.vocabularyEntries.isEmpty {
+            HStack(spacing: 6) {
+                Text("No entries yet. Try adding a snippet like")
+                    .font(.system(size: 12.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.58))
+                Text("\"my email\" → you@example.com")
+                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.75))
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxHeight: fillsSheetHeight ? .infinity : nil, alignment: .top)
+        } else if filteredEntries.isEmpty {
+            HStack(spacing: 10) {
+                Text("No matching entries.")
+                    .font(.system(size: 12.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.6))
+
+                if isFiltering {
+                    DoodleCompactButton(
+                        title: "Clear filters",
+                        accent: DoodleTheme.Colors.paperWarm,
+                        height: 26
+                    ) {
+                        searchQuery = ""
+                        filterKind = .all
+                    }
+                }
+            }
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxHeight: fillsSheetHeight ? .infinity : nil, alignment: .top)
+        } else if fillsSheetHeight {
+            ScrollView {
+                lazyEntriesStack
+                    .padding(.trailing, 4)
+            }
+            .frame(maxHeight: .infinity)
+        } else if filteredEntries.count > 5 {
+            ScrollView {
+                lazyEntriesStack
+                    .padding(.trailing, 4)
+            }
+            .frame(height: 280)
+        } else {
+            lazyEntriesStack
+        }
+    }
+
+    private var lazyEntriesStack: some View {
+        let entries = filteredEntries
+        return LazyVStack(spacing: 0) {
+            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                if index > 0 {
+                    DoodleRowDivider()
+                }
+                VocabularyRowView(
+                    entry: entry,
+                    onToggle: { appState.toggleVocabularyEntry(id: entry.id) },
+                    onEdit: { editingEntry = entry },
+                    onDelete: { appState.deleteVocabularyEntry(id: entry.id) }
+                )
+            }
+        }
+    }
+
+    private var spokenField: some View {
+        TextField("Spoken phrase", text: $spokenInput)
+            .textFieldStyle(.plain)
+            .font(.system(size: 13, weight: .medium, design: .rounded))
+            .foregroundStyle(DoodleTheme.Colors.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(minWidth: 120)
+            .background(DoodleTheme.Colors.paperWarm.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(HushTheme.hairline, lineWidth: DoodleTheme.Stroke.hairline)
+            )
+            .onSubmit {
+                submitEntry()
+            }
+    }
+
+    private var replacementField: some View {
+        TextField("Replacement", text: $replacementInput)
+            .textFieldStyle(.plain)
+            .font(.system(size: 13, weight: .medium, design: .rounded))
+            .foregroundStyle(DoodleTheme.Colors.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(minWidth: 130)
+            .background(DoodleTheme.Colors.paperWarm.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(HushTheme.hairline, lineWidth: DoodleTheme.Stroke.hairline)
+            )
+            .onSubmit {
+                submitEntry()
+            }
+    }
+
+    private var kindPicker: some View {
+        Picker("Kind", selection: $selectedKind) {
+            ForEach(VocabularyKind.allCases, id: \.self) { kind in
+                Text(kind.displayName).tag(kind)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .frame(width: 146)
+    }
+
+    private var addButton: some View {
+        DoodleCompactButton(
+            title: "Add",
+            symbol: "plus",
+            accent: canAddEntry ? DoodleTheme.Colors.yellow : DoodleTheme.Colors.paperWarm,
+            height: 31
+        ) {
+            submitEntry()
+        }
+        .disabled(!canAddEntry)
+        .opacity(canAddEntry ? 1.0 : 0.5)
+    }
+
+    private func submitEntry() {
+        guard canAddEntry else { return }
+        appState.addVocabularyEntry(
+            spoken: spokenInput,
+            replacement: replacementInput,
+            kind: selectedKind
+        )
+        spokenInput = ""
+        replacementInput = ""
+    }
+}
+
+private struct VocabularyRowView: View {
+    let entry: VocabularyEntry
+    let onToggle: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+
+    private var toggleBinding: Binding<Bool> {
+        Binding(
+            get: { entry.isEnabled },
+            set: { _ in onToggle() }
+        )
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Toggle("", isOn: toggleBinding)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(HushTheme.brandAccent)
+                .controlSize(.small)
+
+            Text(entry.kind.displayName)
+                .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.8))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(
+                    entry.kind == .snippet
+                        ? DoodleTheme.Colors.blue.opacity(0.18)
+                        : DoodleTheme.Colors.yellow.opacity(0.28),
+                    in: Capsule()
+                )
+                .fixedSize(horizontal: true, vertical: false)
+
+            Text("\(entry.spoken) → \(entry.replacement)")
+                .font(.system(size: 13, weight: .medium, design: .rounded))
+                .foregroundStyle(entry.isEnabled ? DoodleTheme.Colors.ink : DoodleTheme.Colors.ink.opacity(0.45))
+                .lineLimit(2)
+                .textSelection(.enabled)
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 2) {
+                Button(action: onEdit) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.6))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Edit entry")
+                .accessibilityLabel("Edit \(entry.spoken)")
+
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.55))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Remove entry")
+                .accessibilityLabel("Remove \(entry.spoken)")
+            }
+        }
+        .padding(.vertical, 7)
+    }
+}
+
+private struct VocabularyEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let entry: VocabularyEntry
+    let onSave: (VocabularyEntry) -> Void
+
+    @State private var spoken: String
+    @State private var replacement: String
+    @State private var kind: VocabularyKind
+    @State private var isEnabled: Bool
+
+    init(entry: VocabularyEntry, onSave: @escaping (VocabularyEntry) -> Void) {
+        self.entry = entry
+        self.onSave = onSave
+        _spoken = State(initialValue: entry.spoken)
+        _replacement = State(initialValue: entry.replacement)
+        _kind = State(initialValue: entry.kind)
+        _isEnabled = State(initialValue: entry.isEnabled)
+    }
+
+    private var canSave: Bool {
+        !spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !replacement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        ZStack {
+            DoodlePaperBackground()
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Image(systemName: "pencil.line")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(DoodleTheme.Colors.orange)
+                    Text("Edit Entry")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+                    Spacer()
+                }
+
+                DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Spoken phrase")
+                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.72))
+                            TextField("Spoken phrase", text: $spoken)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 13, weight: .medium, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.ink)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(DoodleTheme.Colors.paperWarm.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(HushTheme.hairline, lineWidth: DoodleTheme.Stroke.hairline)
+                                )
+                                .onSubmit { saveAndDismiss() }
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Replacement")
+                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.72))
+                            TextField("Replacement", text: $replacement)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 13, weight: .medium, design: .rounded))
+                                .foregroundStyle(DoodleTheme.Colors.ink)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(DoodleTheme.Colors.paperWarm.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(HushTheme.hairline, lineWidth: DoodleTheme.Stroke.hairline)
+                                )
+                                .onSubmit { saveAndDismiss() }
+                        }
+
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("Type")
+                                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.72))
+                                Picker("Kind", selection: $kind) {
+                                    ForEach(VocabularyKind.allCases, id: \.self) { value in
+                                        Text(value.displayName).tag(value)
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: 160)
+                            }
+
+                            Spacer()
+
+                            Toggle(isOn: $isEnabled) {
+                                Text("Enabled")
+                                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                                    .foregroundStyle(DoodleTheme.Colors.ink)
+                            }
+                            .toggleStyle(.switch)
+                            .tint(HushTheme.brandAccent)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Spacer()
+
+                    DoodleCompactButton(
+                        title: "Cancel",
+                        accent: DoodleTheme.Colors.paperWarm,
+                        height: 31
+                    ) {
+                        dismiss()
+                    }
+                    .keyboardShortcut(.cancelAction)
+
+                    DoodleCompactButton(
+                        title: "Save",
+                        accent: canSave ? DoodleTheme.Colors.yellow : DoodleTheme.Colors.paperWarm,
+                        height: 31,
+                        showsStrongBorder: canSave
+                    ) {
+                        saveAndDismiss()
+                    }
+                    .disabled(!canSave)
+                    .opacity(canSave ? 1.0 : 0.5)
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20)
+        }
+        .preferredColorScheme(.light)
+        .frame(width: 420)
+    }
+
+    private func saveAndDismiss() {
+        guard canSave else { return }
+        onSave(
+            VocabularyEntry(
+                id: entry.id,
+                spoken: spoken,
+                replacement: replacement,
+                kind: kind,
+                isEnabled: isEnabled
+            )
+        )
+        dismiss()
+    }
+}
+
+private struct ManageVocabularySheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var appState: AppState
+
+    @State private var spokenInput = ""
+    @State private var replacementInput = ""
+    @State private var selectedKind: VocabularyKind = .spelling
+    @State private var searchQuery = ""
+    @State private var filterKind: VocabularyFilterKind = .all
+    @State private var editingEntry: VocabularyEntry?
+
+    var body: some View {
+        ZStack {
+            DoodlePaperBackground()
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Image(systemName: "text.book.closed.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(DoodleTheme.Colors.orange)
+
+                    Text("Dictionary & Snippets")
+                        .font(.system(size: 18, weight: .bold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+
+                    Text(vocabularyCountLabel(appState.vocabularyEntries.count))
+                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.68))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(DoodleTheme.Colors.paperWarm, in: Capsule())
+
+                    Spacer()
+
+                    DoodleCompactButton(
+                        title: "Done",
+                        accent: DoodleTheme.Colors.yellow,
+                        height: 30,
+                        showsStrongBorder: true
+                    ) {
+                        dismiss()
+                    }
+                    .keyboardShortcut(.cancelAction)
+                }
+
+                DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 18) {
+                    VocabularyManagerContent(
+                        appState: appState,
+                        spokenInput: $spokenInput,
+                        replacementInput: $replacementInput,
+                        selectedKind: $selectedKind,
+                        searchQuery: $searchQuery,
+                        filterKind: $filterKind,
+                        editingEntry: $editingEntry,
+                        fillsSheetHeight: true
+                    )
+                }
+            }
+            .padding(20)
+        }
+        .preferredColorScheme(.light)
+        .frame(minWidth: 540, idealWidth: 640, minHeight: 460, idealHeight: 540)
+        .sheet(item: $editingEntry) { entry in
+            VocabularyEditorSheet(entry: entry) { updated in
+                appState.updateVocabularyEntry(updated)
+            }
         }
     }
 }

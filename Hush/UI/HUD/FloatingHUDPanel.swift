@@ -27,16 +27,17 @@ final class FloatingHUDPanel: NSPanel {
         hasShadow = false
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
-        isMovable = false
-        isMovableByWindowBackground = false
+        isMovable = true
+        isMovableByWindowBackground = true
         isReleasedWhenClosed = false
         animationBehavior = .none
         ignoresMouseEvents = false
     }
 }
 
-/// Hosting view configured so interactive SwiftUI controls inside the non-activating
-/// HUD receive clicks immediately without activating Hush or moving the panel.
+/// Hosting view configured so interactive SwiftUI controls and pill drag gestures
+/// inside the non-activating HUD receive pointer events immediately without
+/// activating Hush or letting AppKit hijack button clicks.
 @MainActor
 final class FloatingHUDHostingView<Content: View>: NSHostingView<Content> {
     override var mouseDownCanMoveWindow: Bool { false }
