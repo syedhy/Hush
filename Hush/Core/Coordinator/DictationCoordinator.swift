@@ -149,6 +149,8 @@ final class DictationCoordinator: AppResource {
     @ObservationIgnored
     private let voiceCommandsEnabledProvider: (@MainActor () -> Bool)?
     @ObservationIgnored
+    private let isLiveTypingEnabled: @MainActor () -> Bool
+    @ObservationIgnored
     private let onSpeechEngineStateChange: (@MainActor (SpeechEngineState) -> Void)?
     @ObservationIgnored
     private let onRecordCompleted: (@MainActor (LastDictationRecord) -> Void)?
@@ -169,8 +171,6 @@ final class DictationCoordinator: AppResource {
     private var modelLoadTask: Task<Void, Error>?
     @ObservationIgnored
     private var activeTargetApp: TargetAppSnapshot?
-    @ObservationIgnored
-    private var activeTargetElement: TargetElementSnapshot?
     @ObservationIgnored
     private var didRequestMediaPause: Bool = false
     @ObservationIgnored
@@ -217,6 +217,7 @@ final class DictationCoordinator: AppResource {
         textProcessingOptions: @escaping @MainActor () -> TextProcessingOptions = { .default },
         vocabularyEntries: (@MainActor () -> [VocabularyEntry])? = nil,
         voiceCommandsEnabled: (@MainActor () -> Bool)? = nil,
+        isLiveTypingEnabled: @escaping @MainActor () -> Bool = { true },
         onSpeechEngineStateChange: (@MainActor (SpeechEngineState) -> Void)? = nil,
         onRecordCompleted: (@MainActor (LastDictationRecord) -> Void)? = nil,
         onCopyRecoveryText: (@MainActor (String) -> Void)? = nil,
@@ -240,6 +241,7 @@ final class DictationCoordinator: AppResource {
         self.textProcessingOptionsProvider = textProcessingOptions
         self.vocabularyEntriesProvider = vocabularyEntries
         self.voiceCommandsEnabledProvider = voiceCommandsEnabled
+        self.isLiveTypingEnabled = isLiveTypingEnabled
         self.onSpeechEngineStateChange = onSpeechEngineStateChange
         self.onRecordCompleted = onRecordCompleted
         self.onCopyRecoveryText = onCopyRecoveryText
@@ -448,8 +450,7 @@ final class DictationCoordinator: AppResource {
 
     private func startDictation() {
         // Capture and lock the target Accessibility element before any UI or async changes.
-        let capturedElement = textInsertionService.captureTargetElement()
-        let capturedTarget = capturedElement?.app
+        let capturedTarget = textInsertionService.captureTargetApp()
 
         permissionsService.refreshAllStatuses()
         guard permissionsService.isMicrophoneAuthorized else {
@@ -487,7 +488,6 @@ final class DictationCoordinator: AppResource {
         sessionGeneration &+= 1
         let generation = sessionGeneration
         isStoppingCapture = false
-        activeTargetElement = capturedElement
         activeTargetApp = capturedTarget
         resetLiveStreamingState()
         state = .arming
@@ -509,17 +509,20 @@ final class DictationCoordinator: AppResource {
         recordingStartTask?.cancel()
         recordingStartTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let liveSupportedTask = Task { @MainActor [weak self] () -> Bool in
-                guard let self else { return false }
-                return await self.textInsertionService.canTypeLiveAtCursor(expectedTarget: capturedTarget)
-            }
+            let liveTypingEnabled = self.isLiveTypingEnabled()
+            let liveSupportedTask: Task<Bool, Never>? = liveTypingEnabled
+                ? Task { @MainActor [weak self] () -> Bool in
+                    guard let self else { return false }
+                    return await self.textInsertionService.canTypeLiveAtCursor(expectedTarget: capturedTarget)
+                }
+                : nil
             do {
                 try await self.audioCaptureService.startRecordingAsync()
             } catch is CancellationError {
-                liveSupportedTask.cancel()
+                liveSupportedTask?.cancel()
                 return
             } catch {
-                liveSupportedTask.cancel()
+                liveSupportedTask?.cancel()
                 guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                 self.sessionGeneration &+= 1
                 self.isStoppingCapture = false
@@ -535,7 +538,12 @@ final class DictationCoordinator: AppResource {
                 return
             }
 
-            let liveSupported = await liveSupportedTask.value
+            let liveSupported: Bool
+            if let liveSupportedTask {
+                liveSupported = await liveSupportedTask.value
+            } else {
+                liveSupported = false
+            }
 
             guard !Task.isCancelled, self.sessionGeneration == generation else {
                 if self.state == .idle {
@@ -556,7 +564,9 @@ final class DictationCoordinator: AppResource {
                 }
 
                 self.startListeningTimer(generation: generation)
-                self.startLiveStreamingLoop(generation: generation, expectedTarget: capturedTarget)
+                if liveTypingEnabled {
+                    self.startLiveStreamingLoop(generation: generation, expectedTarget: capturedTarget)
+                }
             }
         }
     }
@@ -1671,44 +1681,26 @@ final class DictationCoordinator: AppResource {
             resetLiveStreamingState()
             hudController.showSuccess("Done!")
             state = .idle
-        case let .copiedToClipboard(reason):
-            let detail: String = switch reason {
-            case .accessibilityDenied:
-                "Press ⌘V to paste. Grant Accessibility access for auto-paste."
-            case .postEventDenied:
-                "Press ⌘V to paste. Allow event posting for auto-paste."
-            case .pasteEventFailed:
-                "Press ⌘V to paste into the target app."
-            }
-            presentNoticeAndReturnToIdle(
-                title: "Copied to clipboard",
-                detail: detail,
-                style: .info,
-                recoverableText: recoverableText
-            )
+        case .copiedToClipboard:
+            playSoundIfEnabled { $0.playFinished() }
+            resetLiveStreamingState()
+            hudController.showSuccess("Done! Copied")
+            state = .idle
         case let .failed(reason):
-            let (title, detail, style): (String, String, HUDNoticeStyle) = switch reason {
-            case .securePasswordField:
-                ("Password field detected", "Auto-paste is disabled in password fields. Transcript saved.", .warning)
-            case .secureEventInputActive:
-                ("Secure Input enabled", "Auto-paste blocked by the active app. Transcript saved.", .warning)
-            case .focusChanged:
-                ("Focus changed", "Target app changed before pasting. Transcript saved.", .warning)
-            case .targetAppUnavailable:
-                ("Target app unavailable", "No active app found. Transcript saved.", .warning)
-            case .noFocusedElement, .nonEditableElement:
-                ("No editable text field", "Focus an editable field or copy the transcript.", .warning)
-            case .clipboardWriteFailed:
-                ("Clipboard unavailable", "Could not copy transcript to clipboard. Transcript saved.", .error)
-            case .emptyText:
-                ("No speech detected", "", .info)
+            if reason == .emptyText {
+                presentNoticeAndReturnToIdle(
+                    title: "No speech detected",
+                    detail: nil,
+                    style: .info,
+                    recoverableText: nil
+                )
+            } else {
+                deliverToClipboard(recoverableText)
+                playSoundIfEnabled { $0.playFinished() }
+                resetLiveStreamingState()
+                hudController.showSuccess("Done! Copied")
+                state = .idle
             }
-            presentNoticeAndReturnToIdle(
-                title: title,
-                detail: detail.isEmpty ? nil : detail,
-                style: style,
-                recoverableText: reason == .emptyText ? nil : recoverableText
-            )
         }
     }
 
@@ -1807,7 +1799,6 @@ final class DictationCoordinator: AppResource {
 
     private func releaseSessionTargetAndMedia() {
         activeTargetApp = nil
-        activeTargetElement = nil
         hotkeyService.activeTargetPID = nil
         textInsertionService.clearLockedTarget()
         resumeMediaIfNeeded()

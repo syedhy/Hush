@@ -1086,13 +1086,7 @@ final class DictationCoordinatorTests: XCTestCase {
         let finished = await waitUntil { !h.completedRecords.value.isEmpty }
         XCTAssertTrue(finished)
 
-        guard case let .notice(title, _, style, recoverableText) = h.hud.viewModel.phase else {
-            XCTFail("Expected HUD notice, got \(h.hud.viewModel.phase)")
-            return
-        }
-        XCTAssertEqual(title, "Copied to clipboard")
-        XCTAssertEqual(style, .info)
-        XCTAssertEqual(recoverableText, "Hello fallback.")
+        XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Done! Copied"))
         XCTAssertEqual(h.completedRecords.value.first?.outcome, .copiedToClipboard(.accessibilityDenied))
         XCTAssertEqual(h.coordinator.state, .idle)
     }
@@ -1117,20 +1111,9 @@ final class DictationCoordinatorTests: XCTestCase {
         let finished = await waitUntil { !h.completedRecords.value.isEmpty }
         XCTAssertTrue(finished)
 
-        guard case let .notice(title, _, style, recoverableText) = h.hud.viewModel.phase else {
-            XCTFail("Expected HUD notice, got \(h.hud.viewModel.phase)")
-            return
-        }
-        XCTAssertEqual(title, "Password field detected")
-        XCTAssertEqual(style, .warning)
-        XCTAssertEqual(recoverableText, "Retain this transcript.")
+        XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Done! Copied"))
         XCTAssertEqual(h.completedRecords.value.first?.finalText, "Retain this transcript.")
-
-        if let text = recoverableText {
-            h.hud.viewModel.onCopyRecovery?(text)
-        }
         XCTAssertEqual(h.copiedTexts.value, ["Retain this transcript."])
-        XCTAssertEqual(h.hud.viewModel.phase, .success(message: "Copied"))
     }
 
     func testMissingMicrophoneAndMissingModelShowNoticesAndStayIdle() {
@@ -1835,11 +1818,8 @@ final class DictationCoordinatorTests: XCTestCase {
             var clearCount = 0
             var simulatedCursorText = ""
             func captureTargetApp() -> TargetAppSnapshot? {
-                TargetAppSnapshot(processIdentifier: 99, bundleIdentifier: "com.apple.Notes", localizedName: "Notes")
-            }
-            func captureTargetElement() -> TargetElementSnapshot? {
                 captureElementCount += 1
-                return TargetElementSnapshot(app: captureTargetApp()!)
+                return TargetAppSnapshot(processIdentifier: 99, bundleIdentifier: "com.apple.Notes", localizedName: "Notes")
             }
             func clearLockedTarget() {
                 clearCount += 1
@@ -2399,6 +2379,72 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertEqual(wakeWord.pauseCount, 2)
         coordinator.cancelActiveDictation()
         XCTAssertEqual(wakeWord.resumeCount, 2)
+    }
+
+    func testLiveTypingDisabledSkipsPartialStreamingAndPastesAllOnFinish() async {
+        let hotkey = MockCoordinatorHotkeyService()
+        hotkey.triggerMode = .toggle
+        let audio = MockCoordinatorAudioCapture()
+        let speech = MockCoordinatorSpeechEngine()
+        let inserter = MockCoordinatorTextInserter()
+        inserter.liveTypingEnabled = true
+        let permissions = MockCoordinatorPermissions()
+        let modelManager = MockCoordinatorModelManager()
+        let hud = MockCoordinatorHUD()
+        let completed = Box<[LastDictationRecord]>([])
+
+        let coordinator = DictationCoordinator(
+            hotkeyService: hotkey,
+            audioCaptureService: audio,
+            speechEngine: speech,
+            textProcessingEngine: DeterministicTextProcessor(),
+            textInsertionService: inserter,
+            permissionsService: permissions,
+            modelManager: modelManager,
+            hudController: hud,
+            liveStreamingInterval: .milliseconds(15),
+            isLiveTypingEnabled: { false },
+            onRecordCompleted: { completed.value.append($0) }
+        )
+
+        await speech.setPartialResultsQueue([
+            TranscriptionResult(
+                text: "partial should not type",
+                audioDuration: 0.3,
+                inferenceDuration: 0.01,
+                rtfx: 30,
+                vadTrimmedDuration: 0.3,
+                speechDetected: true
+            )
+        ])
+        await speech.setNextResult(
+            TranscriptionResult(
+                text: "full transcript pasted at finish",
+                audioDuration: 1.5,
+                inferenceDuration: 0.01,
+                rtfx: 150,
+                vadTrimmedDuration: 1.4,
+                speechDetected: true
+            )
+        )
+
+        audio.liveSamples = [Float](repeating: 0.1, count: 8_000)
+        coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let listening = await waitUntil {
+            if case .listening = coordinator.state { return true }
+            return false
+        }
+        XCTAssertTrue(listening)
+        try? await Task.sleep(for: .milliseconds(70))
+        XCTAssertEqual(inserter.simulatedCursorText, "")
+        let partialCalls = await speech.partialTranscribeCallCount
+        XCTAssertEqual(partialCalls, 0)
+
+        coordinator.handleHotkeyEvent(.pressed(trigger: .optionSpace, receivedAt: .now))
+        let finished = await waitUntil { completed.value.count == 1 && coordinator.state == .idle }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(inserter.insertedTexts.map(\.text), ["Full transcript pasted at finish."])
+        XCTAssertEqual(hud.viewModel.phase, .success(message: "Done!"))
     }
 }
 

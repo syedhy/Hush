@@ -81,6 +81,7 @@ final class AppState {
     private static let contextualAIEnabledDefaultsKey = "hush.textCleanup.contextualAIEnabled"
     private static let removeFillerWordsDefaultsKey = "hush.textCleanup.removeFillerWords"
     private static let voiceCommandsEnabledDefaultsKey = "hush.textCleanup.voiceCommandsEnabled"
+    private static let liveTypingEnabledDefaultsKey = "hush.dictation.isLiveTypingEnabled"
     private static let soundEffectsEnabledDefaultsKey = "hush.soundEffects.isEnabled"
     private static let selectedInputDeviceUIDDefaultsKey = "hush.audio.selectedInputDeviceUID"
     private static let keepRunningInMenuBarDefaultsKey = "hush.lifecycle.keepRunningInMenuBar"
@@ -151,6 +152,12 @@ final class AppState {
     var voiceCommandsEnabled: Bool {
         didSet {
             userDefaults.set(voiceCommandsEnabled, forKey: Self.voiceCommandsEnabledDefaultsKey)
+        }
+    }
+
+    var isLiveTypingEnabled: Bool {
+        didSet {
+            userDefaults.set(isLiveTypingEnabled, forKey: Self.liveTypingEnabledDefaultsKey)
         }
     }
 
@@ -323,6 +330,7 @@ final class AppState {
         self.isContextualAIEnabled = userDefaults.object(forKey: Self.contextualAIEnabledDefaultsKey) as? Bool ?? true
         self.removeFillerWords = userDefaults.object(forKey: Self.removeFillerWordsDefaultsKey) as? Bool ?? true
         self.voiceCommandsEnabled = userDefaults.object(forKey: Self.voiceCommandsEnabledDefaultsKey) as? Bool ?? true
+        self.isLiveTypingEnabled = userDefaults.object(forKey: Self.liveTypingEnabledDefaultsKey) as? Bool ?? true
         self.isSoundEffectsEnabled = userDefaults.object(forKey: Self.soundEffectsEnabledDefaultsKey) as? Bool ?? true
 
         let savedInputDeviceUID = userDefaults.string(forKey: Self.selectedInputDeviceUIDDefaultsKey)
@@ -376,6 +384,9 @@ final class AppState {
             },
             voiceCommandsEnabled: {
                 weakSelf?.voiceCommandsEnabled ?? true
+            },
+            isLiveTypingEnabled: {
+                weakSelf?.isLiveTypingEnabled ?? true
             },
             onSpeechEngineStateChange: { newState in
                 weakSelf?.speechEngineState = newState

@@ -122,6 +122,15 @@ private struct ActiveSettingsRows: View {
             DoodleRowDivider()
 
             DoodleToggleRow(
+                title: "Live typing",
+                subtitle: "Type words at the cursor while you speak. Turn off to paste everything at once when you finish.",
+                isOn: $appState.isLiveTypingEnabled,
+                accent: HushTheme.brandAccent
+            )
+
+            DoodleRowDivider()
+
+            DoodleToggleRow(
                 title: "Sound effects",
                 subtitle: "Plays soft chimes when listening starts, finishes, or copies.",
                 isOn: $appState.isSoundEffectsEnabled,
