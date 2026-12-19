@@ -1568,14 +1568,6 @@ final class DictationCoordinator: AppResource {
             return
         }
 
-        // Avoid distracting full-paragraph retroactive rewrites during live typing;
-        // defer large edits (> 24 chars back) to finalization.
-        if !committedCursorText.isEmpty && delta.eraseCount > 24 {
-            lastPartialSampleCount = samples.count
-            lastPartialRawText = rawForProcessing
-            return
-        }
-
         if !committedCursorText.isEmpty {
             let intact = await textInsertionService.verifyCommittedSpanIntact(
                 committedCursorText,
