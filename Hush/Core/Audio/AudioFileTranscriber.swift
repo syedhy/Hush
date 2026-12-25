@@ -403,6 +403,9 @@ public enum AudioFileTranscriber {
                 if let conversionError {
                     throw AudioFileTranscriberError.decodingFailed(conversionError.localizedDescription)
                 }
+                if status == .error {
+                    throw AudioFileTranscriberError.decodingFailed("AVAudioConverter returned an error.")
+                }
 
                 let framesOut = Int(convertedBuffer.frameLength)
                 if framesOut > 0, let channelData = convertedBuffer.floatChannelData?[0] {
@@ -428,6 +431,9 @@ public enum AudioFileTranscriber {
             }
             if let conversionError {
                 throw AudioFileTranscriberError.decodingFailed(conversionError.localizedDescription)
+            }
+            if status == .error {
+                throw AudioFileTranscriberError.decodingFailed("AVAudioConverter returned an error.")
             }
             let framesOut = Int(convertedBuffer.frameLength)
             if framesOut > 0, let channelData = convertedBuffer.floatChannelData?[0] {
@@ -490,7 +496,13 @@ public enum AudioFileTranscriber {
             let reason = reader.error?.localizedDescription ?? "Failed to start reading audio."
             throw AudioFileTranscriberError.decodingFailed(reason)
         }
+        defer {
+            if reader.status == .reading {
+                reader.cancelReading()
+            }
+        }
 
+        let maxAllowedSamples = Int(ceil((maxDurationSeconds + 1.0) * targetSampleRate))
         var samples: [Float] = []
         if durationSeconds > 0 {
             samples.reserveCapacity(min(Int(ceil(durationSeconds * targetSampleRate)), Int(targetSampleRate * maxDurationSeconds)))
@@ -509,6 +521,13 @@ public enum AudioFileTranscriber {
                 continue
             }
             let floatCount = totalLength / MemoryLayout<Float>.size
+            if samples.count + floatCount > maxAllowedSamples {
+                let estimatedDuration = Double(samples.count + floatCount) / targetSampleRate
+                throw AudioFileTranscriberError.audioTooLong(
+                    duration: estimatedDuration,
+                    maxDuration: maxDurationSeconds
+                )
+            }
             var chunk = [Float](repeating: 0, count: floatCount)
             let status = chunk.withUnsafeMutableBytes { rawBuffer -> OSStatus in
                 guard let baseAddress = rawBuffer.baseAddress else { return kCMBlockBufferBadOffsetParameterErr }

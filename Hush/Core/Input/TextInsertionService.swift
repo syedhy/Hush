@@ -61,6 +61,13 @@ struct PasteboardItemSnapshot: Equatable, Sendable {
 struct PasteboardSnapshot: Equatable, Sendable {
     let changeCount: Int
     let items: [PasteboardItemSnapshot]
+    let isComplete: Bool
+
+    init(changeCount: Int, items: [PasteboardItemSnapshot], isComplete: Bool = true) {
+        self.changeCount = changeCount
+        self.items = items
+        self.isComplete = isComplete
+    }
 }
 
 /// Protocol for services that capture target context and insert dictated text.
@@ -137,17 +144,47 @@ protocol PasteKeyCodeResolving: AnyObject {
     func resolvePasteVirtualKeyCode() -> CGKeyCode
 }
 
-/// Posts a synthetic `⌘V` keyboard shortcut event pair.
+/// Posts a synthetic `⌘V` keyboard shortcut event sequence.
 @MainActor
 protocol PasteEventPosting: AnyObject {
     func postPasteShortcut(virtualKeyCode: CGKeyCode, userData: Int64) -> Bool
+    func postPasteShortcutAsync(virtualKeyCode: CGKeyCode, userData: Int64) async -> Bool
+    func postPasteShortcutAsync(
+        virtualKeyCode: CGKeyCode,
+        userData: Int64,
+        shouldProceed: (@MainActor () -> Bool)?
+    ) async -> Bool
+}
+
+extension PasteEventPosting {
+    func postPasteShortcutAsync(virtualKeyCode: CGKeyCode, userData: Int64) async -> Bool {
+        postPasteShortcut(virtualKeyCode: virtualKeyCode, userData: userData)
+    }
+
+    func postPasteShortcutAsync(
+        virtualKeyCode: CGKeyCode,
+        userData: Int64,
+        shouldProceed: (@MainActor () -> Bool)?
+    ) async -> Bool {
+        if let shouldProceed, !shouldProceed() {
+            return false
+        }
+        return await postPasteShortcutAsync(virtualKeyCode: virtualKeyCode, userData: userData)
+    }
 }
 
 /// Posts synthetic Backspace (`kVK_Delete`) and Unicode keystroke events for live incremental cursor typing.
 @MainActor
 protocol LiveDeltaSending: AnyObject {
     func postBackspace(count: Int, userData: Int64) -> Bool
+    func postBackspaceAsync(count: Int, userData: Int64) async -> Bool
     func postUnicodeString(_ string: String, userData: Int64) -> Bool
+}
+
+extension LiveDeltaSending {
+    func postBackspaceAsync(count: Int, userData: Int64) async -> Bool {
+        postBackspace(count: count, userData: userData)
+    }
 }
 
 /// Live macOS Accessibility, PostEvent, and Secure Event Input checker.
@@ -163,7 +200,31 @@ final class LiveTextInsertionEnvironmentChecker: TextInsertionEnvironmentCheckin
         kAXMenuItemRole as String,
         kAXMenuRole as String,
         kAXToolbarRole as String,
-        kAXTabGroupRole as String
+        kAXTabGroupRole as String,
+        kAXListRole as String,
+        kAXOutlineRole as String,
+        kAXTableRole as String,
+        kAXImageRole as String,
+        kAXScrollBarRole as String,
+        kAXWindowRole as String,
+        kAXApplicationRole as String
+    ]
+
+    private nonisolated static let editableRoles: Set<String> = [
+        kAXTextFieldRole as String,
+        kAXTextAreaRole as String,
+        kAXComboBoxRole as String,
+        "AXSearchField",
+        "AXWebArea"
+    ]
+
+    private nonisolated static let containerRoles: Set<String> = [
+        kAXWindowRole as String,
+        kAXApplicationRole as String
+    ]
+
+    private nonisolated static let editableRoleDescriptionKeywords: [String] = [
+        "text", "edit", "search", "prompt", "message", "input", "editor", "composer"
     ]
 
     func isAccessibilityTrusted() -> Bool {
@@ -187,29 +248,89 @@ final class LiveTextInsertionEnvironmentChecker: TextInsertionEnvironmentCheckin
 
     func inspectFocusedElement() async -> FocusedElementCheckResult {
         // Avoid calling AXUIElement* on our own process from a background thread (AppKit/HIToolbox SIGTRAP).
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
-            return Self.inspectFocusedElementOffMainActor()
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let frontmostPID = frontmost?.processIdentifier
+        let frontmostBundleID = frontmost?.bundleIdentifier
+        if frontmostPID == ProcessInfo.processInfo.processIdentifier {
+            return Self.inspectFocusedElementOffMainActor(targetPID: frontmostPID, bundleID: frontmostBundleID)
         }
         return await Task.detached(priority: .userInitiated) {
-            Self.inspectFocusedElementOffMainActor()
+            Self.inspectFocusedElementOffMainActor(targetPID: frontmostPID, bundleID: frontmostBundleID)
         }.value
     }
 
-    private nonisolated static func inspectFocusedElementOffMainActor() -> FocusedElementCheckResult {
+    private nonisolated static func inspectFocusedElementOffMainActor(
+        targetPID: pid_t?,
+        bundleID: String?
+    ) -> FocusedElementCheckResult {
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, axMessagingTimeoutSeconds)
 
         var focusedValue: CFTypeRef?
-        let error = AXUIElementCopyAttributeValue(
+        var error = AXUIElementCopyAttributeValue(
             systemWide,
             kAXFocusedUIElementAttribute as CFString,
             &focusedValue
         )
 
+        // Electron / SwiftUI / WebView apps (e.g. ChatGPT `com.openai.codex`) sometimes return an error
+        // or a top-level window/app container on the system-wide AX object while exposing the real
+        // focused element on the app's AXUIElement or its focused window.
+        let shouldTryAppFallback: Bool
+        if error != .success {
+            shouldTryAppFallback = true
+        } else if let element = axElement(from: focusedValue),
+                  let role = copyStringAttribute(kAXRoleAttribute as CFString, from: element),
+                  containerRoles.contains(role) {
+            shouldTryAppFallback = true
+        } else {
+            shouldTryAppFallback = false
+        }
+
+        if shouldTryAppFallback, let targetPID {
+            let appElement = AXUIElementCreateApplication(targetPID)
+            AXUIElementSetMessagingTimeout(appElement, axMessagingTimeoutSeconds)
+
+            var appFocusedValue: CFTypeRef?
+            let appError = AXUIElementCopyAttributeValue(
+                appElement,
+                kAXFocusedUIElementAttribute as CFString,
+                &appFocusedValue
+            )
+
+            if appError == .success, let element = axElement(from: appFocusedValue) {
+                let role = copyStringAttribute(kAXRoleAttribute as CFString, from: element)
+                if role.map({ !containerRoles.contains($0) }) ?? true {
+                    focusedValue = appFocusedValue
+                    error = .success
+                } else if let windowFocused = copyFocusedElementFromFocusedWindow(of: appElement) {
+                    focusedValue = windowFocused
+                    error = .success
+                } else if error != .success {
+                    focusedValue = appFocusedValue
+                    error = .success
+                }
+            } else if let windowFocused = copyFocusedElementFromFocusedWindow(of: appElement) {
+                focusedValue = windowFocused
+                error = .success
+            } else if error != .success {
+                error = appError
+            }
+        }
+
         switch error {
         case .apiDisabled:
             return .accessibilityDenied
         case .noValue:
+            // Verified live on /Applications/ChatGPT.app (`com.openai.codex`):
+            // Codex Framework / Electron returns kAXErrorNoValue (-25212) on both systemWide
+            // and app AXUIElement even when the prompt composer is actively focused!
+            // Allow insertion for known Electron/WebView chat apps while keeping strict
+            // `.noFocusedElement` behavior everywhere else (e.g. Finder/Desktop).
+            if let bundleID,
+               TextInsertionService.pastePreferredBundleIDPrefixes.contains(where: { bundleID.hasPrefix($0) }) {
+                return .editableOrAllowed
+            }
             return .noFocusedElement
         case .cannotComplete:
             return .editableOrAllowed
@@ -219,11 +340,13 @@ final class LiveTextInsertionEnvironmentChecker: TextInsertionEnvironmentCheckin
             return .editableOrAllowed
         }
 
-        guard let focusedValue, CFGetTypeID(focusedValue) == AXUIElementGetTypeID() else {
+        guard let focusedElement = axElement(from: focusedValue) else {
+            if let bundleID,
+               TextInsertionService.pastePreferredBundleIDPrefixes.contains(where: { bundleID.hasPrefix($0) }) {
+                return .editableOrAllowed
+            }
             return .noFocusedElement
         }
-
-        let focusedElement = unsafeDowncast(focusedValue, to: AXUIElement.self)
         AXUIElementSetMessagingTimeout(focusedElement, axMessagingTimeoutSeconds)
 
         if let subrole = copyStringAttribute(kAXSubroleAttribute as CFString, from: focusedElement),
@@ -236,11 +359,100 @@ final class LiveTextInsertionEnvironmentChecker: TextInsertionEnvironmentCheckin
                 return .securePasswordField
             }
             if nonEditableRoles.contains(role) {
+                // On ChatGPT (`com.openai.codex`), the focused window container (`AXWindow`) can be
+                // reported when the embedded Chromium composer doesn't expose its own AX node.
+                if containerRoles.contains(role),
+                   let bundleID,
+                   TextInsertionService.pastePreferredBundleIDPrefixes.contains(where: { bundleID.hasPrefix($0) }) {
+                    return .editableOrAllowed
+                }
                 return .nonEditableElement
             }
+            if editableRoles.contains(role) {
+                return .editableOrAllowed
+            }
+            // For Electron / SwiftUI / WebView container roles (e.g. ChatGPT's contenteditable AXGroup),
+            // check the broader set of Chromium/WebKit/AppKit editability signals.
+            if isElementEditable(focusedElement) {
+                return .editableOrAllowed
+            }
+            return .nonEditableElement
         }
 
         return .editableOrAllowed
+    }
+
+    private nonisolated static func axElement(from value: CFTypeRef?) -> AXUIElement? {
+        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return unsafeDowncast(value, to: AXUIElement.self)
+    }
+
+    private nonisolated static func copyFocusedElementFromFocusedWindow(of appElement: AXUIElement) -> AXUIElement? {
+        var windowValue: CFTypeRef?
+        let windowError = AXUIElementCopyAttributeValue(
+            appElement,
+            kAXFocusedWindowAttribute as CFString,
+            &windowValue
+        )
+        guard windowError == .success, let windowElement = axElement(from: windowValue) else {
+            return nil
+        }
+        AXUIElementSetMessagingTimeout(windowElement, axMessagingTimeoutSeconds)
+
+        var childValue: CFTypeRef?
+        let childError = AXUIElementCopyAttributeValue(
+            windowElement,
+            kAXFocusedUIElementAttribute as CFString,
+            &childValue
+        )
+        guard childError == .success else {
+            return nil
+        }
+        return axElement(from: childValue)
+    }
+
+    private nonisolated static func isElementEditable(_ element: AXUIElement) -> Bool {
+        if isAttributeSettable(kAXSelectedTextAttribute as CFString, on: element)
+            || isAttributeSettable(kAXValueAttribute as CFString, on: element)
+            || isAttributeSettable(kAXSelectedTextRangeAttribute as CFString, on: element) {
+            return true
+        }
+        if copyBoolAttribute("AXEditable" as CFString, from: element) == true {
+            return true
+        }
+        if hasAttribute(kAXInsertionPointLineNumberAttribute as CFString, on: element)
+            || hasAttribute(kAXSelectedTextRangeAttribute as CFString, on: element)
+            || hasAttribute(kAXNumberOfCharactersAttribute as CFString, on: element) {
+            return true
+        }
+        if let roleDesc = copyStringAttribute(kAXRoleDescriptionAttribute as CFString, from: element)?.lowercased(),
+           editableRoleDescriptionKeywords.contains(where: { roleDesc.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    private nonisolated static func hasAttribute(_ attribute: CFString, on element: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(element, attribute, &value)
+        return error == .success && value != nil
+    }
+
+    private nonisolated static func copyBoolAttribute(_ attribute: CFString, from element: AXUIElement) -> Bool? {
+        var value: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(element, attribute, &value)
+        guard error == .success, let boolValue = value as? Bool else {
+            return nil
+        }
+        return boolValue
+    }
+
+    private nonisolated static func isAttributeSettable(_ attribute: CFString, on element: AXUIElement) -> Bool {
+        var settable: DarwinBoolean = false
+        let error = AXUIElementIsAttributeSettable(element, attribute, &settable)
+        return error == .success && settable.boolValue
     }
 
     private nonisolated static func copyStringAttribute(_ attribute: CFString, from element: AXUIElement) -> String? {
@@ -295,7 +507,11 @@ final class LivePasteboardAdapter: PasteboardAccessing {
             for type in item.types {
                 guard let data = item.data(forType: type) else { continue }
                 let (newTotal, overflow) = totalBytes.addingReportingOverflow(data.count)
-                guard !overflow, newTotal <= maxTotalBytes else { continue }
+                if overflow || newTotal > maxTotalBytes {
+                    // Abort full snapshot rather than storing a partial/corrupted item that would
+                    // clobber large clipboard data (e.g. TIFF/PDF) upon restore.
+                    return PasteboardSnapshot(changeCount: capturedChangeCount, items: [], isComplete: false)
+                }
                 totalBytes = newTotal
                 representations.append(PasteboardRepresentation(type: type, data: data))
             }
@@ -304,7 +520,7 @@ final class LivePasteboardAdapter: PasteboardAccessing {
             }
         }
 
-        return PasteboardSnapshot(changeCount: capturedChangeCount, items: capturedItems)
+        return PasteboardSnapshot(changeCount: capturedChangeCount, items: capturedItems, isComplete: true)
     }
 
     func writeTransientString(_ string: String) -> Bool {
@@ -335,6 +551,9 @@ final class LivePasteboardAdapter: PasteboardAccessing {
 
     @discardableResult
     func restoreSnapshot(_ snapshot: PasteboardSnapshot) -> Bool {
+        guard snapshot.isComplete else {
+            return false
+        }
         pasteboard.clearContents()
         if snapshot.items.isEmpty {
             return true
@@ -364,20 +583,32 @@ final class LivePasteKeyCodeResolver: PasteKeyCodeResolving {
     private static let ansiVKeyCode = CGKeyCode(kVK_ANSI_V)
 
     func resolvePasteVirtualKeyCode() -> CGKeyCode {
-        if let currentSource = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-           let keyCode = virtualKeyCode(for: "v", in: currentSource) {
-            return keyCode
+        if let currentSource = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() {
+            if let keyCode = virtualKeyCode(for: "v", in: currentSource, modifierKeyState: 1) {
+                return keyCode
+            }
+            if let keyCode = virtualKeyCode(for: "v", in: currentSource, modifierKeyState: 0) {
+                return keyCode
+            }
         }
 
-        if let asciiSource = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
-           let keyCode = virtualKeyCode(for: "v", in: asciiSource) {
-            return keyCode
+        if let asciiSource = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() {
+            if let keyCode = virtualKeyCode(for: "v", in: asciiSource, modifierKeyState: 1) {
+                return keyCode
+            }
+            if let keyCode = virtualKeyCode(for: "v", in: asciiSource, modifierKeyState: 0) {
+                return keyCode
+            }
         }
 
         return Self.ansiVKeyCode
     }
 
-    private func virtualKeyCode(for targetCharacter: String, in inputSource: TISInputSource) -> CGKeyCode? {
+    private func virtualKeyCode(
+        for targetCharacter: String,
+        in inputSource: TISInputSource,
+        modifierKeyState: UInt32
+    ) -> CGKeyCode? {
         guard let rawPointer = TISGetInputSourceProperty(inputSource, kTISPropertyUnicodeKeyLayoutData) else {
             return nil
         }
@@ -400,7 +631,7 @@ final class LivePasteKeyCodeResolver: PasteKeyCodeResolving {
                     layoutPointer,
                     virtualKeyCode,
                     UInt16(kUCKeyActionDisplay),
-                    0,
+                    modifierKeyState,
                     keyboardType,
                     OptionBits(kUCKeyTranslateNoDeadKeysMask),
                     &deadKeyState,
@@ -420,24 +651,90 @@ final class LivePasteKeyCodeResolver: PasteKeyCodeResolving {
     }
 }
 
-/// Posts isolated `⌘V` key events via `CGEventSource(stateID: .privateState)`.
+/// Posts isolated `⌘V` key sequences via `CGEventSource(stateID: .privateState)` with explicit
+/// `kVK_Command` press/release, hold pacing, and a brief wait for toggle-hotkey modifiers to lift.
 @MainActor
 final class LivePasteEventPoster: PasteEventPosting {
+    private static let commandKeyCode = CGKeyCode(kVK_Command)
+    private static let conflictingModifierFlags: CGEventFlags = [.maskAlternate, .maskControl, .maskShift]
+    private static let maxModifierWaitDuration: Duration = .milliseconds(150)
+    private static let modifierPollInterval: Duration = .milliseconds(10)
+    private static let commandLeadDelay: Duration = .milliseconds(12)
+    private static let keyDownHoldDelay: Duration = .milliseconds(12)
+    private static let commandReleaseDelay: Duration = .milliseconds(80)
+
     func postPasteShortcut(virtualKeyCode: CGKeyCode, userData: Int64) -> Bool {
-        guard let source = CGEventSource(stateID: .privateState),
-              let keyDown = CGEvent(keyboardEventSource: source, virtualKey: virtualKeyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: virtualKeyCode, keyDown: false) else {
+        guard let events = makePasteChordEvents(virtualKeyCode: virtualKeyCode, userData: userData) else {
+            return false
+        }
+        events.cmdDown.post(tap: .cghidEventTap)
+        events.keyDown.post(tap: .cghidEventTap)
+        events.keyUp.post(tap: .cghidEventTap)
+        events.cmdUp.post(tap: .cghidEventTap)
+        return true
+    }
+
+    func postPasteShortcutAsync(virtualKeyCode: CGKeyCode, userData: Int64) async -> Bool {
+        await postPasteShortcutAsync(virtualKeyCode: virtualKeyCode, userData: userData, shouldProceed: nil)
+    }
+
+    func postPasteShortcutAsync(
+        virtualKeyCode: CGKeyCode,
+        userData: Int64,
+        shouldProceed: (@MainActor () -> Bool)?
+    ) async -> Bool {
+        await waitForConflictingModifiersToRelease()
+
+        if let shouldProceed, !shouldProceed() {
             return false
         }
 
+        guard let events = makePasteChordEvents(virtualKeyCode: virtualKeyCode, userData: userData) else {
+            return false
+        }
+        events.cmdDown.post(tap: .cghidEventTap)
+        try? await Task.sleep(for: Self.commandLeadDelay)
+        events.keyDown.post(tap: .cghidEventTap)
+        try? await Task.sleep(for: Self.keyDownHoldDelay)
+        events.keyUp.post(tap: .cghidEventTap)
+        try? await Task.sleep(for: Self.commandReleaseDelay)
+        events.cmdUp.post(tap: .cghidEventTap)
+        return true
+    }
+
+    private func makePasteChordEvents(
+        virtualKeyCode: CGKeyCode,
+        userData: Int64
+    ) -> (source: CGEventSource, cmdDown: CGEvent, keyDown: CGEvent, keyUp: CGEvent, cmdUp: CGEvent)? {
+        guard let source = CGEventSource(stateID: .privateState),
+              let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: Self.commandKeyCode, keyDown: true),
+              let keyDown = CGEvent(keyboardEventSource: source, virtualKey: virtualKeyCode, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: virtualKeyCode, keyDown: false),
+              let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: Self.commandKeyCode, keyDown: false) else {
+            return nil
+        }
+
+        cmdDown.flags = .maskCommand
         keyDown.flags = .maskCommand
         keyUp.flags = .maskCommand
-        keyDown.setIntegerValueField(.eventSourceUserData, value: userData)
-        keyUp.setIntegerValueField(.eventSourceUserData, value: userData)
+        cmdUp.flags = []
 
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
-        return true
+        for event in [cmdDown, keyDown, keyUp, cmdUp] {
+            event.setIntegerValueField(.eventSourceUserData, value: userData)
+        }
+        return (source, cmdDown, keyDown, keyUp, cmdUp)
+    }
+
+    private func waitForConflictingModifiersToRelease() async {
+        let clock = ContinuousClock()
+        let deadline = clock.now + Self.maxModifierWaitDuration
+        while clock.now < deadline {
+            let flags = CGEventSource.flagsState(.combinedSessionState)
+            if flags.intersection(Self.conflictingModifierFlags).isEmpty {
+                return
+            }
+            try? await Task.sleep(for: Self.modifierPollInterval)
+        }
     }
 }
 
@@ -465,6 +762,32 @@ final class LiveDeltaSender: LiveDeltaSending {
 
             keyDown.post(tap: .cghidEventTap)
             keyUp.post(tap: .cghidEventTap)
+        }
+        return true
+    }
+
+    func postBackspaceAsync(count: Int, userData: Int64) async -> Bool {
+        guard count > 0 else { return true }
+        guard let source = CGEventSource(stateID: .privateState) else {
+            return false
+        }
+
+        let deleteKeyCode = CGKeyCode(kVK_Delete) // 0x33
+        for index in 0..<count {
+            guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: deleteKeyCode, keyDown: true),
+                  let keyUp = CGEvent(keyboardEventSource: source, virtualKey: deleteKeyCode, keyDown: false) else {
+                return false
+            }
+            keyDown.flags = []
+            keyUp.flags = []
+            keyDown.setIntegerValueField(.eventSourceUserData, value: userData)
+            keyUp.setIntegerValueField(.eventSourceUserData, value: userData)
+
+            keyDown.post(tap: .cghidEventTap)
+            keyUp.post(tap: .cghidEventTap)
+            if count > 1 && index < count - 1 {
+                try? await Task.sleep(for: .microseconds(1_500))
+            }
         }
         return true
     }
@@ -515,6 +838,31 @@ final class TextInsertionService: TextInserting {
     static let maxLiveUnicodeChunkUTF16Units: Int = 16
     /// Character threshold above which `applyIncrementalDelta` switches to transient `⌘V`.
     static let liveTypingPasteFallbackThreshold: Int = 80
+    /// Default delay after writing the clipboard and before posting `⌘V` (matches Handy's 60ms default).
+    static let defaultPrePasteDelay: Duration = .milliseconds(60)
+    /// Default grace window before restoring a transient clipboard snapshot after `⌘V`.
+    static let defaultRestoreGraceDuration: Duration = .milliseconds(400)
+    /// Apps where synthetic `CGEvent` Unicode strings (`virtualKey: 0`) are ignored or dropped
+    /// (e.g. ChatGPT desktop `com.openai.codex`, ChatGPT Classic `com.openai.chat`, Electron chat apps),
+    /// so transient `⌘V` is used for live inserts.
+    nonisolated static let pastePreferredBundleIDPrefixes: [String] = [
+        "com.openai.codex",
+        "com.openai.chat",
+        "com.anthropic.claudefordesktop",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.Discord",
+        "notion.id",
+        "com.linear",
+        "com.figma.Desktop",
+        "com.electron."
+    ]
+
+    func shouldUseTransientPasteForLiveInsert(expectedTarget: TargetAppSnapshot?) -> Bool {
+        guard let bundleID = expectedTarget?.bundleIdentifier ?? frontmostAppProvider.frontmostApplication()?.bundleIdentifier else {
+            return false
+        }
+        return Self.pastePreferredBundleIDPrefixes.contains { bundleID.hasPrefix($0) }
+    }
 
     private struct PendingRestore {
         let token: UUID
@@ -528,10 +876,13 @@ final class TextInsertionService: TextInserting {
     private let keyCodeResolver: any PasteKeyCodeResolving
     private let pasteEventPoster: any PasteEventPosting
     private let liveDeltaSender: any LiveDeltaSending
+    private let prePasteDelay: Duration
     private let restoreGraceDuration: Duration
 
     private var pendingRestore: PendingRestore?
     private var pendingRestoreTask: Task<Void, Never>?
+    private var isPasteOperationInFlight: Bool = false
+    private var pasteWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(
         environmentChecker: any TextInsertionEnvironmentChecking = LiveTextInsertionEnvironmentChecker(),
@@ -539,7 +890,8 @@ final class TextInsertionService: TextInserting {
         pasteboard: any PasteboardAccessing = LivePasteboardAdapter(),
         keyCodeResolver: any PasteKeyCodeResolving = LivePasteKeyCodeResolver(),
         pasteEventPoster: any PasteEventPosting = LivePasteEventPoster(),
-        restoreGraceDuration: Duration = .milliseconds(250),
+        prePasteDelay: Duration = TextInsertionService.defaultPrePasteDelay,
+        restoreGraceDuration: Duration = TextInsertionService.defaultRestoreGraceDuration,
         liveDeltaSender: any LiveDeltaSending = LiveDeltaSender()
     ) {
         self.environmentChecker = environmentChecker
@@ -547,6 +899,7 @@ final class TextInsertionService: TextInserting {
         self.pasteboard = pasteboard
         self.keyCodeResolver = keyCodeResolver
         self.pasteEventPoster = pasteEventPoster
+        self.prePasteDelay = prePasteDelay
         self.restoreGraceDuration = restoreGraceDuration
         self.liveDeltaSender = liveDeltaSender
     }
@@ -575,6 +928,12 @@ final class TextInsertionService: TextInserting {
     }
 
     func insert(_ text: String, expectedTarget: TargetAppSnapshot?, persistClipboard: Bool) async -> TextInsertionOutcome {
+        await withSerializedPaste {
+            await performInsert(text, expectedTarget: expectedTarget, persistClipboard: persistClipboard)
+        }
+    }
+
+    private func performInsert(_ text: String, expectedTarget: TargetAppSnapshot?, persistClipboard: Bool) async -> TextInsertionOutcome {
         flushPendingRestore()
 
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -588,6 +947,8 @@ final class TextInsertionService: TextInserting {
         if let expectedTarget, expectedTarget.processIdentifier != currentFrontmost.processIdentifier {
             return .failed(.focusChanged)
         }
+
+        let targetToVerify = expectedTarget ?? currentFrontmost
 
         if environmentChecker.isSecureEventInputEnabled() {
             return .failed(.secureEventInputActive)
@@ -614,24 +975,59 @@ final class TextInsertionService: TextInserting {
             return .failed(.nonEditableElement)
         }
 
+        // Re-verify target app and Secure Event Input after async AX inspection.
+        if let abortReason = checkPasteSafety(expectedTarget: targetToVerify) {
+            return .failed(abortReason)
+        }
+
         let snapshot = pasteboard.captureSnapshot(maxTotalBytes: Self.maxSnapshotBytes)
 
         let wrote = persistClipboard ? pasteboard.writePersistentString(text) : pasteboard.writeTransientString(text)
         guard wrote else {
-            pasteboard.restoreSnapshot(snapshot)
+            if snapshot.isComplete {
+                pasteboard.restoreSnapshot(snapshot)
+            }
             return .failed(.clipboardWriteFailed)
         }
 
         let expectedChangeCount = pasteboard.changeCount
-        let pasteKeyCode = keyCodeResolver.resolvePasteVirtualKeyCode()
+        if prePasteDelay > .zero {
+            try? await Task.sleep(for: prePasteDelay)
+        }
 
-        guard pasteEventPoster.postPasteShortcut(
+        if let abortReason = checkPasteSafety(expectedTarget: targetToVerify) {
+            if !persistClipboard && snapshot.isComplete && pasteboard.changeCount == expectedChangeCount {
+                pasteboard.restoreSnapshot(snapshot)
+            }
+            return .failed(abortReason)
+        }
+
+        let pasteKeyCode = keyCodeResolver.resolvePasteVirtualKeyCode()
+        var abortedBySafetyCheck: TextInsertionFailureReason?
+
+        guard await pasteEventPoster.postPasteShortcutAsync(
             virtualKeyCode: pasteKeyCode,
-            userData: Self.syntheticPasteUserData
+            userData: Self.syntheticPasteUserData,
+            shouldProceed: { [weak self] in
+                guard let self else { return false }
+                if let reason = self.checkPasteSafety(expectedTarget: targetToVerify) {
+                    abortedBySafetyCheck = reason
+                    return false
+                }
+                return true
+            }
         ) else {
+            if let abortedBySafetyCheck {
+                if !persistClipboard && snapshot.isComplete && pasteboard.changeCount == expectedChangeCount {
+                    pasteboard.restoreSnapshot(snapshot)
+                }
+                return .failed(abortedBySafetyCheck)
+            }
             if !persistClipboard {
                 guard pasteboard.writePersistentString(text) else {
-                    pasteboard.restoreSnapshot(snapshot)
+                    if snapshot.isComplete {
+                        pasteboard.restoreSnapshot(snapshot)
+                    }
                     return .failed(.clipboardWriteFailed)
                 }
             }
@@ -677,7 +1073,7 @@ final class TextInsertionService: TextInserting {
         }
 
         if safeEraseCount > 0 {
-            guard liveDeltaSender.postBackspace(
+            guard await liveDeltaSender.postBackspaceAsync(
                 count: safeEraseCount,
                 userData: Self.syntheticPasteUserData
             ) else {
@@ -689,8 +1085,10 @@ final class TextInsertionService: TextInserting {
             return true
         }
 
-        if insertText.contains("\n") || insertText.count > Self.liveTypingPasteFallbackThreshold {
-            return await pasteTransientForLiveDelta(insertText)
+        if insertText.contains("\n")
+            || insertText.count > Self.liveTypingPasteFallbackThreshold
+            || shouldUseTransientPasteForLiveInsert(expectedTarget: expectedTarget) {
+            return await pasteTransientForLiveDelta(insertText, expectedTarget: expectedTarget)
         }
 
         let chunks = Self.chunkUTF16Safe(insertText, maxCodeUnits: Self.maxLiveUnicodeChunkUTF16Units)
@@ -708,7 +1106,7 @@ final class TextInsertionService: TextInserting {
             return
         }
 
-        _ = liveDeltaSender.postBackspace(count: count, userData: Self.syntheticPasteUserData)
+        _ = await liveDeltaSender.postBackspaceAsync(count: count, userData: Self.syntheticPasteUserData)
     }
 
     func stopAndCleanUp() {
@@ -755,31 +1153,87 @@ final class TextInsertionService: TextInserting {
         return true
     }
 
-    private func pasteTransientForLiveDelta(_ text: String) async -> Bool {
-        flushPendingRestore()
-
-        let snapshot = pasteboard.captureSnapshot(maxTotalBytes: Self.maxSnapshotBytes)
-        guard pasteboard.writeTransientString(text) else {
-            pasteboard.restoreSnapshot(snapshot)
-            return false
+    private func withSerializedPaste<T>(_ operation: () async -> T) async -> T {
+        while isPasteOperationInFlight {
+            await withCheckedContinuation { continuation in
+                pasteWaiters.append(continuation)
+            }
         }
-
-        let expectedChangeCount = pasteboard.changeCount
-        let pasteKeyCode = keyCodeResolver.resolvePasteVirtualKeyCode()
-
-        guard pasteEventPoster.postPasteShortcut(
-            virtualKeyCode: pasteKeyCode,
-            userData: Self.syntheticPasteUserData
-        ) else {
-            pasteboard.restoreSnapshot(snapshot)
-            return false
+        isPasteOperationInFlight = true
+        defer {
+            isPasteOperationInFlight = false
+            if !pasteWaiters.isEmpty {
+                let next = pasteWaiters.removeFirst()
+                next.resume()
+            }
         }
+        return await operation()
+    }
 
-        await scheduleAndAwaitClipboardRestore(
-            expectedChangeCount: expectedChangeCount,
-            snapshot: snapshot
-        )
-        return true
+    private func checkPasteSafety(expectedTarget: TargetAppSnapshot?) -> TextInsertionFailureReason? {
+        guard let currentFrontmost = frontmostAppProvider.frontmostApplication() else {
+            return .targetAppUnavailable
+        }
+        if let expectedTarget, expectedTarget.processIdentifier != currentFrontmost.processIdentifier {
+            return .focusChanged
+        }
+        if environmentChecker.isSecureEventInputEnabled() {
+            return .secureEventInputActive
+        }
+        return nil
+    }
+
+    private func pasteTransientForLiveDelta(_ text: String, expectedTarget: TargetAppSnapshot?) async -> Bool {
+        await withSerializedPaste {
+            flushPendingRestore()
+
+            let initialTarget = expectedTarget ?? frontmostAppProvider.frontmostApplication()
+            guard checkPasteSafety(expectedTarget: initialTarget) == nil else {
+                return false
+            }
+
+            let snapshot = pasteboard.captureSnapshot(maxTotalBytes: Self.maxSnapshotBytes)
+            guard pasteboard.writeTransientString(text) else {
+                if snapshot.isComplete {
+                    pasteboard.restoreSnapshot(snapshot)
+                }
+                return false
+            }
+
+            let expectedChangeCount = pasteboard.changeCount
+            if prePasteDelay > .zero {
+                try? await Task.sleep(for: prePasteDelay)
+            }
+
+            guard checkPasteSafety(expectedTarget: initialTarget) == nil else {
+                if snapshot.isComplete && pasteboard.changeCount == expectedChangeCount {
+                    pasteboard.restoreSnapshot(snapshot)
+                }
+                return false
+            }
+
+            let pasteKeyCode = keyCodeResolver.resolvePasteVirtualKeyCode()
+
+            guard await pasteEventPoster.postPasteShortcutAsync(
+                virtualKeyCode: pasteKeyCode,
+                userData: Self.syntheticPasteUserData,
+                shouldProceed: { [weak self] in
+                    guard let self else { return false }
+                    return self.checkPasteSafety(expectedTarget: initialTarget) == nil
+                }
+            ) else {
+                if snapshot.isComplete && pasteboard.changeCount == expectedChangeCount {
+                    pasteboard.restoreSnapshot(snapshot)
+                }
+                return false
+            }
+
+            await scheduleAndAwaitClipboardRestore(
+                expectedChangeCount: expectedChangeCount,
+                snapshot: snapshot
+            )
+            return true
+        }
     }
 
     private func scheduleAndAwaitClipboardRestore(
@@ -844,6 +1298,9 @@ final class TextInsertionService: TextInserting {
     }
 
     private func restoreIfChangeCountMatches(_ pending: PendingRestore) {
+        guard pending.snapshot.isComplete else {
+            return
+        }
         guard pasteboard.changeCount == pending.expectedChangeCount else {
             return
         }

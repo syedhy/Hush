@@ -39,6 +39,7 @@ private final class MockHotkeyTapBackend: HotkeyTapBackend, @unchecked Sendable 
     private let lock = NSLock()
     private var _isTapEnabled: Bool = true
     private var _stopCount: Int = 0
+    private var _blockReturnHistory: [Bool] = []
     private var machine: HotkeyStateMachine
     private let signalContinuation: AsyncStream<HotkeyTapSignal>.Continuation
 
@@ -64,6 +65,10 @@ private final class MockHotkeyTapBackend: HotkeyTapBackend, @unchecked Sendable 
 
     var stopCount: Int {
         lock.withLock { _stopCount }
+    }
+
+    var blockReturnHistory: [Bool] {
+        lock.withLock { _blockReturnHistory }
     }
 
     func setTapEnabled(_ enabled: Bool) {
@@ -95,6 +100,12 @@ private final class MockHotkeyTapBackend: HotkeyTapBackend, @unchecked Sendable 
     }
 
     func updateActiveTargetPID(_ pid: pid_t?) {}
+
+    func updateBlockReturnWhileLiveTyping(_ enabled: Bool) {
+        lock.withLock {
+            _blockReturnHistory.append(enabled)
+        }
+    }
 
     func updateShouldCaptureEscape(_ predicate: (@Sendable () -> Bool)?) {
         lock.withLock {
@@ -2064,5 +2075,133 @@ final class HotkeyServiceTests: XCTestCase {
             XCTAssertFalse(pause.isEmpty)
             XCTAssertFalse(resume.isEmpty)
         }
+    }
+
+    // MARK: - Live-Typing Return Blocking Tests
+
+    func testBlockReturnWhileLiveTypingDispatchesDynamicallyThroughProtocols() {
+        let permissions = MockPermissionsProvider(isAccessibilityTrusted: true)
+        var createdBackend: MockHotkeyTapBackend?
+
+        let service = HotkeyService(
+            permissionsService: permissions,
+            observeSystemNotifications: false,
+            watchdogInterval: .seconds(10),
+            systemInputProbe: { _ in
+                HotkeySystemInputSnapshot(isSecureInputEnabled: false, activeModifiers: [], isTriggerKeyDown: false)
+            },
+            backendFactory: { mode, trigger, triggerMode, isDictationActive, continuation in
+                let backend = MockHotkeyTapBackend(
+                    mode: mode,
+                    trigger: trigger,
+                    triggerMode: triggerMode,
+                    isDictationActive: isDictationActive,
+                    signalContinuation: continuation
+                )
+                createdBackend = backend
+                return backend
+            }
+        )
+
+        let controlling: any HotkeyControlling = service
+        controlling.startIfAuthorized(allowListenOnlyFallback: false)
+        guard let backend = createdBackend else {
+            return XCTFail("Expected mock backend")
+        }
+
+        // Dynamic dispatch through `any HotkeyControlling` -> `any HotkeyTapBackend`.
+        controlling.blockReturnWhileLiveTyping = true
+        XCTAssertTrue(controlling.blockReturnWhileLiveTyping)
+        XCTAssertEqual(backend.blockReturnHistory.last, true)
+
+        controlling.blockReturnWhileLiveTyping = false
+        XCTAssertFalse(controlling.blockReturnWhileLiveTyping)
+        XCTAssertEqual(backend.blockReturnHistory.last, false)
+
+        controlling.stopAndCleanUp()
+    }
+
+    func testShouldSwallowLiveTypingReturnEnforcesAllSafetyGates() {
+        // Allowed only when activeFilter, enabled, dictation active, unmodified, no launcher, matching PID.
+        XCTAssertTrue(HotkeyService.shouldSwallowLiveTypingReturn(
+            mode: .activeFilter,
+            blockReturnWhileLiveTyping: true,
+            isDictationActive: true,
+            modifiers: [],
+            targetPID: 1234,
+            frontmostPID: 1234,
+            launcherOverlayVisible: false
+        ))
+
+        // Must NOT swallow outside active dictation.
+        XCTAssertFalse(HotkeyService.shouldSwallowLiveTypingReturn(
+            mode: .activeFilter,
+            blockReturnWhileLiveTyping: true,
+            isDictationActive: false,
+            modifiers: [],
+            targetPID: 1234,
+            frontmostPID: 1234,
+            launcherOverlayVisible: false
+        ))
+
+        // Must NOT swallow when disabled or in listenOnly mode.
+        XCTAssertFalse(HotkeyService.shouldSwallowLiveTypingReturn(
+            mode: .activeFilter,
+            blockReturnWhileLiveTyping: false,
+            isDictationActive: true,
+            modifiers: [],
+            targetPID: 1234,
+            frontmostPID: 1234,
+            launcherOverlayVisible: false
+        ))
+        XCTAssertFalse(HotkeyService.shouldSwallowLiveTypingReturn(
+            mode: .listenOnly,
+            blockReturnWhileLiveTyping: true,
+            isDictationActive: true,
+            modifiers: [],
+            targetPID: 1234,
+            frontmostPID: 1234,
+            launcherOverlayVisible: false
+        ))
+
+        // Must NOT swallow modified Return (Cmd+Return / Shift+Return).
+        XCTAssertFalse(HotkeyService.shouldSwallowLiveTypingReturn(
+            mode: .activeFilter,
+            blockReturnWhileLiveTyping: true,
+            isDictationActive: true,
+            modifiers: .command,
+            targetPID: 1234,
+            frontmostPID: 1234,
+            launcherOverlayVisible: false
+        ))
+        XCTAssertFalse(HotkeyService.shouldSwallowLiveTypingReturn(
+            mode: .activeFilter,
+            blockReturnWhileLiveTyping: true,
+            isDictationActive: true,
+            modifiers: .shift,
+            targetPID: 1234,
+            frontmostPID: 1234,
+            launcherOverlayVisible: false
+        ))
+
+        // Must NOT swallow when launcher overlay is visible or frontmost app changed.
+        XCTAssertFalse(HotkeyService.shouldSwallowLiveTypingReturn(
+            mode: .activeFilter,
+            blockReturnWhileLiveTyping: true,
+            isDictationActive: true,
+            modifiers: [],
+            targetPID: 1234,
+            frontmostPID: 1234,
+            launcherOverlayVisible: true
+        ))
+        XCTAssertFalse(HotkeyService.shouldSwallowLiveTypingReturn(
+            mode: .activeFilter,
+            blockReturnWhileLiveTyping: true,
+            isDictationActive: true,
+            modifiers: [],
+            targetPID: 1234,
+            frontmostPID: 5678,
+            launcherOverlayVisible: false
+        ))
     }
 }

@@ -9,6 +9,7 @@ struct DiagnosticsView: View {
     @State private var lastErrorMessage: String?
     @State private var copiedTranscriptFeedback = false
     @State private var isStartingOrStopping = false
+    @State private var modelPendingDeletion: ASRModelChoice?
 
     private var permissions: PermissionsService { appState.permissionsService }
     private var capture: AudioCaptureService { appState.audioCaptureService }
@@ -34,6 +35,28 @@ struct DiagnosticsView: View {
             modelManager.refreshInstalledModels()
             _ = modelManager.checkLocalAvailability()
             await appState.loadSpeechModelsIfReady()
+        }
+        .confirmationDialog(
+            "Delete \(modelPendingDeletion?.displayName ?? "model")?",
+            isPresented: Binding(
+                get: { modelPendingDeletion != nil },
+                set: { if !$0 { modelPendingDeletion = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let model = modelPendingDeletion {
+                Button("Delete (\(model.formattedSize))", role: .destructive) {
+                    appState.deleteModel(model.id)
+                    modelPendingDeletion = nil
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                modelPendingDeletion = nil
+            }
+        } message: {
+            if let model = modelPendingDeletion {
+                Text("This removes \(model.displayName) (\(model.formattedSize)) from this Mac. You can download it again anytime.")
+            }
         }
     }
 
@@ -484,7 +507,7 @@ struct DiagnosticsView: View {
                     .disabled(appState.isSwitchingModel || appState.dictationCoordinator.isBusy)
 
                     Button {
-                        appState.deleteModel(model.id)
+                        modelPendingDeletion = model
                     } label: {
                         Image(systemName: "trash")
                             .font(.system(size: 12, weight: .semibold))
@@ -832,6 +855,9 @@ struct MicrophoneSelectorRow: View {
     }
 
     private func deviceLabel(_ device: AudioInputDevice) -> String {
+        if device.isBuiltIn && device.isDefault {
+            return "\(device.name) (Built-in, Default)"
+        }
         if device.isBuiltIn {
             return "\(device.name) (Built-in)"
         }

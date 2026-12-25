@@ -801,7 +801,9 @@ final class AudioCaptureService: AppResource {
                     }
                 }
 
-            self.zeroStreamFallbackTask = nil
+            if self.captureSessionID == sessionID {
+                self.zeroStreamFallbackTask = nil
+            }
 
             switch result {
             case .success(let started):
@@ -1120,7 +1122,9 @@ final class AudioCaptureService: AppResource {
                 }
             }
 
-            self.configRestartTask = nil
+            if self.captureSessionID == sessionID {
+                self.configRestartTask = nil
+            }
             guard !Task.isCancelled,
                   self.captureSessionID == sessionID,
                   self.state == .arming || self.state == .recording else {

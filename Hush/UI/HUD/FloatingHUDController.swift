@@ -281,9 +281,13 @@ final class FloatingHUDController: AppResource {
                     x: savedOrigin.x + (size.width / 2.0),
                     y: savedOrigin.y + (size.height / 2.0)
                 )
-                let screen = screenContaining(point: savedCenter) ?? activeScreen()
-                let clamped = clampedOrigin(savedOrigin, size: size, on: screen)
-                return NSRect(origin: clamped, size: size)
+                if let screen = screenContaining(point: savedCenter) {
+                    let clamped = clampedOrigin(savedOrigin, size: size, on: screen)
+                    return NSRect(origin: clamped, size: size)
+                }
+                // Saved custom origin lies on a disconnected display; fall back cleanly
+                // to default bottom-center on the active screen without clobbering the saved spot.
+                return centeredBottomFrame(for: size, on: activeScreen())
             } else {
                 let currentFrame = panel.frame
                 let anchoredOrigin = NSPoint(

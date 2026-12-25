@@ -701,23 +701,38 @@ final class TextProcessingTests: XCTestCase {
         XCTAssertFalse(VoiceCommandProcessor.containsScratchThat("hello world"))
     }
 
-    func testStripTrailingStopPhraseStrictThatsItHush() {
-        let s1 = VoiceCommandProcessor.stripTrailingStopPhrase(from: "Send the update, that's it hush.")
-        XCTAssertTrue(s1.didTriggerStop)
-        XCTAssertEqual(s1.text, "Send the update")
+    func testVocabularyApplyDoesNotFuzzyCorruptCommonEnglishWords() {
+        let entries = [
+            VocabularyEntry(spoken: "Claude", replacement: "Claude", kind: .spelling),
+            VocabularyEntry(spoken: "Slate", replacement: "Slate", kind: .spelling),
+            VocabularyEntry(spoken: "Swift", replacement: "Swift", kind: .spelling),
+            VocabularyEntry(spoken: "Notion", replacement: "Notion", kind: .spelling),
+            VocabularyEntry(spoken: "Codex", replacement: "Codex", kind: .spelling),
+            VocabularyEntry(spoken: "Docker", replacement: "Docker", kind: .spelling),
+            VocabularyEntry(spoken: "Hush", replacement: "Hush", kind: .spelling),
+            VocabularyEntry(spoken: "ex code", replacement: "Xcode", kind: .spelling)
+        ]
 
-        let s2 = VoiceCommandProcessor.stripTrailingStopPhrase(from: "Meeting notes thats it hush")
-        XCTAssertTrue(s2.didTriggerStop)
-        XCTAssertEqual(s2.text, "Meeting notes")
+        let input = "The cloud state shift motion coder locker hash in ex code."
+        let result = VocabularyStore.apply(to: input, entries: entries)
+        XCTAssertEqual(result, "The cloud state shift motion coder locker hash in Xcode.")
+    }
 
-        let s3 = VoiceCommandProcessor.stripTrailingStopPhrase(from: "that's it hush!")
-        XCTAssertTrue(s3.didTriggerStop)
-        XCTAssertEqual(s3.text, "")
+    func testVoiceCommandIdiomGuardsAndEmDashHandling() {
+        let commands = VoiceCommandProcessor()
 
-        // Non-predefined stop phrases must NOT trigger stop or strip words.
-        let s4 = VoiceCommandProcessor.stripTrailingStopPhrase(from: "Let me finish the report stop hush")
-        XCTAssertFalse(s4.didTriggerStop)
-        XCTAssertEqual(s4.text, "Let me finish the report stop hush")
+        // Idiomatic uses must stay untouched and not register as triggers.
+        XCTAssertEqual(commands.process("scratch that off the list").text, "scratch that off the list")
+        XCTAssertFalse(commands.process("scratch that off the list").didScratch)
+        XCTAssertEqual(commands.process("scratch that idea").text, "scratch that idea")
+        XCTAssertFalse(commands.process("scratch that idea").didScratch)
+        XCTAssertFalse(VoiceCommandProcessor.containsScratchThat("scratch that off the list"))
+        XCTAssertFalse(VoiceCommandProcessor.containsScratchThat("scratch that idea"))
+
+        // Punctuation-only em dash token should not be deleted as a standalone word.
+        let emDashResult = commands.process("Hello, — scratch that")
+        XCTAssertTrue(emDashResult.didScratch)
+        XCTAssertFalse(emDashResult.text.contains("Hello"), "Expected word 'Hello' to be scratched rather than only '—', got: \(emDashResult.text)")
     }
 }
 

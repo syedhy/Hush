@@ -20,7 +20,7 @@ private final class MockAppResource: AppResource {
 @MainActor
 final class AppLifecycleTests: XCTestCase {
     func testInitialAppState() {
-        let state = AppState()
+        let state = makeIsolatedAppState()
 
         XCTAssertEqual(state.selectedSection, .overview)
         XCTAssertTrue(state.isMainWindowOpen)
@@ -29,7 +29,7 @@ final class AppLifecycleTests: XCTestCase {
     }
 
     func testBackgroundStatusWhenMainWindowCloses() {
-        let state = AppState()
+        let state = makeIsolatedAppState()
         state.isMainWindowOpen = false
 
         XCTAssertEqual(state.status, .backgroundActive)
@@ -37,7 +37,7 @@ final class AppLifecycleTests: XCTestCase {
     }
 
     func testResourceRegistrationAndReverseTeardown() {
-        let state = AppState()
+        let state = makeIsolatedAppState()
         var stopped: [String] = []
 
         let first = MockAppResource(id: "first") { stopped.append($0) }
@@ -71,7 +71,11 @@ final class AppLifecycleTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let state = AppState(historyStore: makeIsolatedHistoryStore(), userDefaults: defaults)
+        let state = AppState(
+            historyStore: makeIsolatedHistoryStore(),
+            vocabularyStore: makeIsolatedVocabularyStore(),
+            userDefaults: defaults
+        )
         let controller = StatusBarController(
             appState: state,
             onOpenMainWindow: {},
@@ -126,7 +130,11 @@ final class AppLifecycleTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let state = AppState(historyStore: makeIsolatedHistoryStore(), userDefaults: defaults)
+        let state = AppState(
+            historyStore: makeIsolatedHistoryStore(),
+            vocabularyStore: makeIsolatedVocabularyStore(),
+            userDefaults: defaults
+        )
         XCTAssertTrue(state.isCleanupEnabled)
         XCTAssertTrue(state.isContextualAIEnabled)
         XCTAssertTrue(state.removeFillerWords)
@@ -154,7 +162,11 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertFalse(state.textProcessingOptions.voiceCommandsEnabled)
         XCTAssertTrue(state.mediaPlaybackService.isEnabled)
 
-        let reloaded = AppState(userDefaults: defaults)
+        let reloaded = AppState(
+            historyStore: makeIsolatedHistoryStore(),
+            vocabularyStore: makeIsolatedVocabularyStore(),
+            userDefaults: defaults
+        )
         XCTAssertFalse(reloaded.isCleanupEnabled)
         XCTAssertFalse(reloaded.isContextualAIEnabled)
         XCTAssertFalse(reloaded.removeFillerWords)
@@ -168,16 +180,34 @@ final class AppLifecycleTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let state = AppState(historyStore: makeIsolatedHistoryStore(), userDefaults: defaults)
+        let emptyModelsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HushEmptyModels-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: emptyModelsDir)
+        }
+        let modelManager = ModelManager(modelsRootDirectory: emptyModelsDir, userDefaults: defaults)
+
+        let state = AppState(
+            modelManager: modelManager,
+            historyStore: makeIsolatedHistoryStore(),
+            vocabularyStore: makeIsolatedVocabularyStore(),
+            userDefaults: defaults
+        )
         defer { state.dictationCoordinator.cancelForQuit() }
 
+        XCTAssertEqual(state.hudController.viewModel.phase, .hidden)
         state.toggleDictation()
-        switch state.dictationCoordinator.state {
-        case .idle, .arming, .listening:
-            break
-        case .processing, .inserting, .notice:
-            XCTFail("Unexpected coordinator state after toggleDictation: \(state.dictationCoordinator.state)")
+
+        // With an empty models dir (and/or unauthorized mic in CI), coordinator must actively
+        // surface a warning notice on the HUD — never silently remain hidden/no-op.
+        guard case let .notice(title, _, style, _) = state.hudController.viewModel.phase else {
+            return XCTFail("Expected warning notice after toggleDictation(), got \(state.hudController.viewModel.phase)")
         }
+        XCTAssertEqual(style, .warning)
+        XCTAssertTrue(
+            title == "Microphone Access Needed" || title == "Speech Model Required",
+            "Unexpected notice title: \(title)"
+        )
     }
 
     func testNavigationSectionTitlesAndOrder() {
@@ -197,7 +227,11 @@ final class AppLifecycleTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let state = AppState(historyStore: makeIsolatedHistoryStore(), userDefaults: defaults)
+        let state = AppState(
+            historyStore: makeIsolatedHistoryStore(),
+            vocabularyStore: makeIsolatedVocabularyStore(),
+            userDefaults: defaults
+        )
         XCTAssertTrue(state.isSoundEffectsEnabled)
         XCTAssertNil(state.selectedInputDeviceUID)
         XCTAssertNil(state.audioCaptureService.selectedInputDeviceUID)
@@ -206,14 +240,22 @@ final class AppLifecycleTests: XCTestCase {
         state.selectedInputDeviceUID = "BuiltInMicrophoneDevice"
         XCTAssertEqual(state.audioCaptureService.selectedInputDeviceUID, "BuiltInMicrophoneDevice")
 
-        let reloaded = AppState(userDefaults: defaults)
+        let reloaded = AppState(
+            historyStore: makeIsolatedHistoryStore(),
+            vocabularyStore: makeIsolatedVocabularyStore(),
+            userDefaults: defaults
+        )
         XCTAssertFalse(reloaded.isSoundEffectsEnabled)
         XCTAssertEqual(reloaded.selectedInputDeviceUID, "BuiltInMicrophoneDevice")
         XCTAssertEqual(reloaded.audioCaptureService.selectedInputDeviceUID, "BuiltInMicrophoneDevice")
 
         reloaded.selectedInputDeviceUID = nil
         XCTAssertNil(reloaded.audioCaptureService.selectedInputDeviceUID)
-        let cleared = AppState(userDefaults: defaults)
+        let cleared = AppState(
+            historyStore: makeIsolatedHistoryStore(),
+            vocabularyStore: makeIsolatedVocabularyStore(),
+            userDefaults: defaults
+        )
         XCTAssertNil(cleared.selectedInputDeviceUID)
         XCTAssertNil(cleared.audioCaptureService.selectedInputDeviceUID)
     }
@@ -227,12 +269,38 @@ final class AppLifecycleTests: XCTestCase {
         return HistoryStore(fileURL: dir.appendingPathComponent("history.json", isDirectory: false))
     }
 
+    private func makeIsolatedVocabularyStore() -> VocabularyStore {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HushAppLifecycleVocab-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        return VocabularyStore(fileURL: dir.appendingPathComponent("vocabulary.json", isDirectory: false))
+    }
+
+    private func makeIsolatedAppState() -> AppState {
+        let suiteName = "com.hyder.HushTests.AppLifecycle.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        return AppState(
+            historyStore: makeIsolatedHistoryStore(),
+            vocabularyStore: makeIsolatedVocabularyStore(),
+            userDefaults: defaults
+        )
+    }
+
     func testRecentDictationsCappedNewestFirstAndCleared() {
         let suiteName = "com.hyder.HushTests.Recent.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let state = AppState(historyStore: makeIsolatedHistoryStore(), userDefaults: defaults)
+        let state = AppState(
+            historyStore: makeIsolatedHistoryStore(),
+            vocabularyStore: makeIsolatedVocabularyStore(),
+            userDefaults: defaults
+        )
         XCTAssertTrue(state.recentDictations.isEmpty)
 
         for index in 1...55 {
@@ -256,23 +324,19 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertTrue(state.recentDictations.isEmpty)
     }
 
-    func testVocabularyCRUDAndQuickRewritePreservesHistory() async {
-        let suiteName = "com.hyder.HushTests.VocabRewrite.\(UUID().uuidString)"
+    func testVocabularyCRUDAndHistoryPreservation() async {
+        let suiteName = "com.hyder.HushTests.VocabHistory.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("HushVocabRewriteTests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("HushVocabHistoryTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let vocabStore = VocabularyStore(fileURL: dir.appendingPathComponent("vocabulary.json"))
         let historyStore = HistoryStore(fileURL: dir.appendingPathComponent("history.json"))
-        let mockProcessor = ContextualAITextProcessor(
-            availabilityProvider: { true }
-        )
 
         let state = AppState(
-            textProcessor: mockProcessor,
             historyStore: historyStore,
             vocabularyStore: vocabStore,
             userDefaults: defaults
@@ -305,30 +369,23 @@ final class AppLifecycleTests: XCTestCase {
     }
 
     func testApplicationShouldTerminateKeepsRunningWhenEnabled() {
+        let keepRunningKey = "hush.lifecycle.keepRunningInMenuBar"
+        let hadOriginalValue = UserDefaults.standard.object(forKey: keepRunningKey) != nil
+        let originalValue = UserDefaults.standard.bool(forKey: keepRunningKey)
+        defer {
+            if hadOriginalValue {
+                UserDefaults.standard.set(originalValue, forKey: keepRunningKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: keepRunningKey)
+            }
+        }
+
         let delegate = AppDelegate()
-        let originalKeepRunning = delegate.appState.keepRunningInMenuBar
         delegate.appState.keepRunningInMenuBar = true
-        defer { delegate.appState.keepRunningInMenuBar = originalKeepRunning }
 
         let reply = delegate.applicationShouldTerminate(NSApplication.shared)
         XCTAssertEqual(reply, .terminateCancel)
         XCTAssertFalse(delegate.appState.isMainWindowOpen)
-    }
-
-    func testWakeWordDefaultsDisabled() {
-        let suiteName = "com.hyder.HushTests.WakeWord.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let state = AppState(historyStore: makeIsolatedHistoryStore(), userDefaults: defaults)
-        XCTAssertFalse(state.wakeWordEnabled)
-        XCTAssertEqual(state.wakeWordPhrase, "Hey Hush")
-        XCTAssertFalse(state.wakeWordIsListening)
-        XCTAssertFalse(state.wakeWordUsingBuiltInMic)
-        XCTAssertNil(state.wakeWordStatusError)
-
-        state.tearDownResources()
-        XCTAssertFalse(state.wakeWordIsListening)
     }
 
     func testAppStateCopyTextCallsPermanentCopy() {
@@ -355,6 +412,7 @@ final class AppLifecycleTests: XCTestCase {
         let state = AppState(
             textInsertionService: spy,
             historyStore: makeIsolatedHistoryStore(),
+            vocabularyStore: makeIsolatedVocabularyStore(),
             userDefaults: defaults
         )
 

@@ -1,7 +1,7 @@
 # Hush — Product Requirements Document (PRD)
 
-**Status:** Phase 0 Approved — Implementing Phase 1 Application Shell  
-**Target Platform:** macOS on Apple Silicon (`arm64`), minimum deployment target **`macOS 14.0` (Sonoma)**  
+**Status:** Shipped v0.1.0 (note: original Phase 0 spec below updated for key code divergences — see inline notes)  
+**Target Platform:** macOS on Apple Silicon (`arm64`), minimum deployment target **`macOS 14.0` (Sonoma)** *(Compact Multilingual & Phonon 2.5 require macOS 15+; Apple Intelligence cleanup requires macOS 26+)*  
 **Distribution:** Direct distribution (notarized, non-sandboxed Hardened Runtime `.dmg` / `.app`)  
 **Source License:** MIT License
 
@@ -12,7 +12,7 @@
 **Hush** is a fast, native macOS local AI dictation application for Apple Silicon Macs. It lets users press a global push-to-talk shortcut in any application—browsers, terminals, editors, email, chat—speak naturally, and have accurately punctuated text inserted directly at their cursor within milliseconds, with zero cloud dependency.
 
 ### Core Product Pillars
-1. **100% Local & Private:** All voice activity detection, speech recognition, and text cleanup run entirely on-device using Apple Neural Engine (ANE) / CPU. Audio and transcripts never leave the Mac, no account or sign-in is required, and zero audio recordings are permanently retained by default.
+1. **100% Local & Private:** All voice activity detection, speech recognition, and text cleanup run entirely on-device using Apple Neural Engine (ANE) / CPU. Audio and transcripts never leave the Mac, no account or sign-in is required, and optional `.wav` recording clips are kept strictly locally (default: **2 weeks**, Favorites protected; opt-out via `"Don't save audio"` in Settings).
 2. **Native Mac Ergonomics:** Built in native Swift, SwiftUI, and AppKit—lightweight memory footprint, instant cold/warm response, crisp floating non-activating HUD, true menu-bar + window lifecycle (`⌘W` keeps dictation alive; `⌘Q` exits cleanly).
 3. **Reliable Everywhere:** Works seamlessly across Cocoa apps, Electron/Chromium (VS Code, Slack, Discord), web browsers, and terminals via layout-aware paste insertion and safe clipboard preservation, with clean fallback when Accessibility permission is unavailable.
 4. **Focused V1 Scope:** Does one job exceptionally well—push-to-talk dictation—without bloating the app with meeting-note recorders, multi-gigabyte local LLMs, cloud API managers, or voice-chat assistants.
@@ -46,8 +46,8 @@ On first launch, Hush opens a single main window and walks the user sequentially
    - Displays exact download size, disk-space preflight check, resumable progress bar, checksum verification status, and CoreML compilation warmup status so the user's first dictation is fast.
    - Zero silent background downloads: model downloads begin only with user consent during onboarding or from Model Settings.
 4. **Shortcut Setup & Quick Practice:**
-   - Defaults to **`Right Command`** (with presets such as `Fn` / Globe, `Right Option`, and `Option + Space`, plus custom shortcut recording).
-   - Includes a brief live practice area ("Hold your shortcut and say a sentence") so the user verifies mic level, transcription, and insertion before closing onboarding.
+   - Defaults to **`⌥ Space`** in **Press to toggle** mode (with **Hold to talk**, presets such as `Right Command`, `Fn` / Globe, `Right Option`, and custom shortcut recording).
+   - Includes a brief live practice area ("Press your shortcut and say a sentence") so the user verifies mic level, transcription, and insertion before closing onboarding.
 
 ### 3.2 Push-to-Talk Dictation Loop (Primary Workflow)
 1. **Trigger Press (Key-Down):**
@@ -76,7 +76,7 @@ On first launch, Hush opens a single main window and walks the user sequentially
   - Single-instance management window (no `⌘N` window multiplication).
   - Contains:
     - **Overview / Status & Quick Test:** Active model status, shortcut badge, quick **System Check** diagnostic banner (Microphone, Accessibility, Model readiness, Disk space).
-    - **Recent Dictations (History):** Up to the most recent **100** transcripts with timestamp, word/duration metadata, one-click Copy, and Delete / Clear All.
+    - **Recent Dictations (History):** Up to the most recent **50** transcripts (plus starred Favorites) with timestamp, word/duration metadata, one-click Copy, optional local `.wav` playback (default retention: 2 weeks, opt-out available), and Delete / Clear All.
     - **Settings (`⌘,` or embedded tab):** General (launch at login, dictation sound cues, HUD toggle, optional Dock behavior), Shortcut configuration, Audio Input selection, Model management (verify/redownload/delete), and Text Cleanup preferences.
 - **Menu Bar (`NSStatusItem`):**
   - Persistent menu-bar icon reflecting idle / listening / processing / warning states.
@@ -87,8 +87,8 @@ On first launch, Hush opens a single main window and walks the user sequentially
   - Pressing **`⌘Q`** (when Hush is active) or clicking **Quit Hush** in the menu bar performs a full, clean shutdown: tears down the event tap, stops any active audio capture, flushes pending atomic history writes, and exits.
 
 ### 3.4 History & Data Management
-- **Local History Cap:** Retains at most the **100 most recent** dictations in `~/Library/Application Support/Hush/history.json`. Older entries are pruned automatically on insert.
-- **Zero Audio Persistence:** Audio buffers exist strictly in RAM for the duration of a single dictation session and are never written to disk. History rows store text and lightweight metadata only (no audio replay or stored WAV files in V1).
+- **Local History Cap:** Retains at most the **50 most recent** non-favorite dictations in `~/Library/Application Support/Hush/history.json`. Older non-favorite entries are pruned automatically on insert.
+- **Optional Local Audio Retention:** By default, `RecordingRetentionPeriod` is **2 weeks** (`.weeks2`), storing 16 kHz mono `.wav` clips in `~/Library/Application Support/Hush/recordings/` for inline replay and re-transcription (Favorites are protected until unfavorited or deleted). Users can switch retention to **Don't save audio**, **Keep with history**, **3 days**, or **3 months** in Settings.
 
 ---
 
@@ -98,12 +98,12 @@ On first launch, Hush opens a single main window and walks the user sequentially
 |---|---|---|
 | **Architecture & Hardware** | Native Swift/SwiftUI/AppKit, Apple Silicon (`arm64`) only | Intel (`x86_64`), iOS/iPadOS |
 | **Distribution** | Direct notarized `.dmg` / `.app` (non-sandboxed Hardened Runtime) | Mac App Store / App Sandbox builds |
-| **Speech Recognition** | Single bundled/managed offline Parakeet CoreML model + Silero VAD v6.2.1 gate | Multi-model marketplace, live streaming partial text overlay, Whisper/MLX engines |
-| **Trigger Model** | Global Push-to-Talk (`CGEventTap`, modifier-only + key combos, `Esc` cancel) *(Hybrid Click+Hold pending approval)* | Voice-activated wake words, continuous always-on mic listening |
-| **Audio Handling** | On-demand `AVAudioEngine` -> 16 kHz mono Float32 in memory; zero disk retention | Saved WAV recordings, audio replay, voice-note file import (`WAV`/`MP3`), system audio capture |
-| **Text Cleanup** | Deterministic `<1 ms` punctuation/spacing/artifact cleanup (+ optional filler toggle) | Context-aware semantic correction (inferring mispronounced words/proper nouns/cultural references from sentence context) & rich formatting via Apple `FoundationModels` (`macOS 26+`) or small local LLM |
-| **Text Transformation** | Plain dictated text insertion | Coding modes, prompt-based rewriting of selected text, translation, voice editing commands |
-| **Customization** | Shortcut selection, input device, cleanup toggles | Custom vocabulary / hotword biasing, spoken text snippets / macro expansion |
+| **Speech Recognition** | 6 selectable offline CoreML models (Parakeet Ultra/v2/v3/Redux/110M + Phonon 2.5 ANE) + Silero VAD v6.2.1 gate | Whisper/MLX cloud engines |
+| **Trigger Model** | Global **`⌥ Space`** (**Press to toggle** default, optional **Hold to talk**, `CGEventTap`, `Esc` cancel) | Voice-activated wake words, continuous always-on mic listening |
+| **Audio Handling** | On-demand `AVAudioEngine` -> 16 kHz mono Float32; optional local `.wav` retention (default **2 weeks**, opt-out); drag-and-drop audio file import | System audio capture, cloud upload |
+| **Text Cleanup** | Deterministic `<1 ms` cleanup (+ optional filler toggle) + optional on-device Apple `FoundationModels` (`macOS 26+`) | External cloud LLM APIs |
+| **Text Transformation** | Plain dictated text insertion + `"scratch that"` single-word delete | Coding modes, prompt-based rewriting of selected text, translation |
+| **Customization** | Shortcut & activation mode, input device, cleanup toggles, custom dictionary & snippets | Team SSO/admin |
 | **Product Surface** | Global dictation + 100-entry text history + Settings + System Check | Meeting Notes, speaker diarization, call detection, team SSO/admin |
 | **Updates & Licensing** | Manual check / clean direct install | Sparkle auto-updater, paid licensing/telemetry servers |
 
@@ -113,7 +113,7 @@ On first launch, Hush opens a single main window and walks the user sequentially
 
 1. **Offline-by-Construction Runtime:** Once the user downloads the local speech model, Hush sets the speech framework to strict offline mode (`ModelHub.offlineMode = true`) and loads only pre-verified local CoreML bundles. Dictation never touches the network.
 2. **Zero Account & Zero Telemetry:** No login, no analytics SDKs, no crash uploaders, and no usage tracking.
-3. **Ephemeral Audio:** Audio samples are captured strictly on demand, held only in memory, and released immediately upon transcription completion or cancellation.
+3. **Optional Local Audio Retention:** When `RecordingRetentionPeriod` is `.never`, audio samples exist only in memory and are discarded immediately. Under the current default (`.weeks2`), local 16 kHz mono `.wav` clips are saved strictly on-device in `~/Library/Application Support/Hush/recordings/` and auto-pruned after 2 weeks (Favorites protected).
 4. **Time Machine Hygiene:** Model weights under `~/Library/Application Support/Hush/Models/` are flagged with `isExcludedFromBackup = true` so multi-hundred-megabyte downloads do not bloat user Time Machine backups.
 5. **Clipboard Privacy:** Transient paste operations attach `org.nspasteboard.TransientType` and `org.nspasteboard.AutoGeneratedType` so third-party clipboard history utilities do not record dictated snippets when restoring the user's clipboard, and secure password inputs (`AXSecureTextField` / `IsSecureEventInputEnabled`) are respected.
 
@@ -136,7 +136,7 @@ On first launch, Hush opens a single main window and walks the user sequentially
 4. **Model Integrity & Storage:**
    - All downloaded model files pass byte-size, SHA-256 checksum, and `.mlmodelc` structural validation in staging before becoming active; interrupted downloads resume cleanly; `Hush/Models` is isolated from `~/Library/Application Support/FluidAudio/Models` and excluded from Time Machine.
 5. **History Persistence:**
-   - History persists atomically across quits and force-terminations, strictly capped at `100` entries, with zero `.wav`/`.m4a` files written to disk.
+   - History persists atomically across quits and force-terminations, capped at `50` recent non-favorite entries (Favorites preserved), with `.wav` clips retained only per user's `RecordingRetentionPeriod` setting (default: 2 weeks).
 
 ---
 
@@ -146,8 +146,8 @@ The following product choices have been approved by the user:
 
 1. **V1 Single Default Speech Model:** **Parakeet Ultra** (`parakeet-ultra-coreml`, **632.16 MB**, 25 European languages including English, `CC-BY-4.0`, fastest/highest accuracy on Apple Neural Engine).
 2. **Minimum macOS Deployment Target:** **`macOS 14.0` (Sonoma)**.
-3. **V1 Shortcut Trigger Mode:** **Push-to-Talk (Hold)**, configurable during onboarding and in Settings.
-4. **Default Global Hotkey:** **`Right Command`** (with presets including `Option + Space`, `Fn` / Globe, `Right Option`, and custom shortcut recording).
+3. **Default Shortcut Trigger Mode:** **Press to toggle** (configurable to **Hold to talk** during onboarding and in Settings).
+4. **Default Global Hotkey:** **`⌥ Space`** (with presets including `Right Command`, `Fn` / Globe, `Right Option`, and custom shortcut recording).
 5. **Cancellation / Fallback Clipboard Behavior:** If dictated text cannot be pasted (e.g., Accessibility unavailable), or if the user presses `Esc` to cancel after speech has been transcribed / during insertion, Hush copies the text directly to `NSPasteboard.general` so nothing is lost.
 6. **Dock Visibility Preference:** Keep **`.regular`** (Dock icon visible) by default in V1 for predictable `⌘Q` and window recovery.
 7. **Filler-Word Cleanup Default:** **ON by default** (toggleable in Settings) alongside deterministic punctuation/spacing cleanup.

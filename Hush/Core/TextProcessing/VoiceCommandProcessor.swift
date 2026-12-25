@@ -23,7 +23,7 @@ public struct VoiceCommandResult: Equatable, Sendable {
 }
 
 /// Fast, zero-latency deterministic processor supporting only the `"scratch that"` voice command
-/// (deletes the immediately preceding single word) plus trailing `"That's it Hush"` stop-phrase stripping.
+/// (deletes the immediately preceding single word).
 public struct VoiceCommandProcessor: Sendable {
     private static let scratchPrecedingGuards: Set<String> = [
         "don't", "dont", "didn't", "didnt", "won't", "wont",
@@ -35,58 +35,15 @@ public struct VoiceCommandProcessor: Sendable {
     private static let scratchFollowingGuards: Set<String> = [
         "itch", "car", "paint", "paintwork", "surface", "spot",
         "screen", "door", "table", "couch", "wall", "floor",
-        "record", "back", "glass", "finish", "wood"
+        "record", "back", "glass", "finish", "wood",
+        "off", "out", "down", "idea"
     ]
-
-    /// Predefined hands-free stop phrase.
-    public static let stopPhrase = "That's it Hush"
 
     public init() {}
 
-    /// Returns `true` when `rawText` contains a `"scratch that"` trigger phrase.
+    /// Returns `true` when `rawText` contains a word-bounded, non-idiomatic `"scratch that"` trigger phrase.
     public static func containsScratchThat(_ rawText: String) -> Bool {
-        rawText.range(of: "scratch that", options: [.caseInsensitive]) != nil
-    }
-
-    /// Strips the strict trailing stop phrase `"That's it Hush"` (case-insensitively, ignoring
-    /// trailing punctuation) and removes any dangling trailing `"that's it"` fragment.
-    public static func stripTrailingStopPhrase(
-        from text: String,
-        wakePhrase: String = "Hey Hush"
-    ) -> (text: String, didTriggerStop: Bool) {
-        _ = wakePhrase
-        guard !text.isEmpty else {
-            return (text, false)
-        }
-
-        var matchEnd = text.endIndex
-        while matchEnd > text.startIndex {
-            let prev = text.index(before: matchEnd)
-            let ch = text[prev]
-            if ch.isWhitespace || ".!?,".contains(ch) {
-                matchEnd = prev
-            } else {
-                break
-            }
-        }
-        guard matchEnd > text.startIndex else {
-            return (text, false)
-        }
-
-        let candidateSlice = text[..<matchEnd]
-        let stopCandidates: [[String]] = [
-            ["that's", "it", "hush"],
-            ["thats", "it", "hush"]
-        ]
-
-        for phraseTokens in stopCandidates {
-            if let cutIndex = matchTrailingTokens(phraseTokens, in: candidateSlice, fullText: text) {
-                let remaining = trimTrailingSeparators(String(text[..<cutIndex]))
-                return (remaining, true)
-            }
-        }
-
-        return (text, false)
+        Self.findNextScratchThat(in: rawText, from: rawText.startIndex) != nil
     }
 
     /// Processes `"scratch that"` left-to-right, deleting only the single preceding word.
@@ -105,7 +62,7 @@ public struct VoiceCommandProcessor: Sendable {
         var iterations = 0
 
         while iterations < maxIterations, searchStart < working.endIndex {
-            guard let range = findNextScratchThat(in: working, from: searchStart) else {
+            guard let range = Self.findNextScratchThat(in: working, from: searchStart) else {
                 break
             }
             iterations += 1
@@ -126,7 +83,7 @@ public struct VoiceCommandProcessor: Sendable {
 
     // MARK: - Private Helpers
 
-    private func findNextScratchThat(in text: String, from start: String.Index) -> Range<String.Index>? {
+    private static func findNextScratchThat(in text: String, from start: String.Index) -> Range<String.Index>? {
         var cursor = start
         while cursor < text.endIndex,
               let range = text.range(of: "scratch that", options: [.caseInsensitive], range: cursor..<text.endIndex) {
@@ -138,7 +95,7 @@ public struct VoiceCommandProcessor: Sendable {
         return nil
     }
 
-    private func hasWordBoundaries(_ range: Range<String.Index>, in text: String) -> Bool {
+    private static func hasWordBoundaries(_ range: Range<String.Index>, in text: String) -> Bool {
         if range.lowerBound > text.startIndex {
             let prev = text[text.index(before: range.lowerBound)]
             if prev.isLetter || prev.isNumber || prev == "_" {
@@ -154,7 +111,7 @@ public struct VoiceCommandProcessor: Sendable {
         return true
     }
 
-    private func isFalsePositive(range: Range<String.Index>, in text: String) -> Bool {
+    private static func isFalsePositive(range: Range<String.Index>, in text: String) -> Bool {
         if let prev = immediatelyPrecedingWord(before: range.lowerBound, in: text),
            Self.scratchPrecedingGuards.contains(prev) {
             return true
@@ -170,11 +127,12 @@ public struct VoiceCommandProcessor: Sendable {
         replacing range: Range<String.Index>,
         in text: String
     ) -> (text: String, resumeIndex: String.Index) {
+        let separatorPunctuation: Set<Character> = [" ", "\t", ",", ".", "!", "?", ";", ":", "—", "–", "-"]
         var beforeEnd = range.lowerBound
         while beforeEnd > text.startIndex {
             let prev = text.index(before: beforeEnd)
             let ch = text[prev]
-            if ch == " " || ch == "\t" || ch == "," || ch == "." || ch == "!" || ch == "?" || ch == ";" || ch == ":" {
+            if separatorPunctuation.contains(ch) {
                 beforeEnd = prev
             } else {
                 break
@@ -224,63 +182,7 @@ public struct VoiceCommandProcessor: Sendable {
         return (combined, resume)
     }
 
-    private static func matchTrailingTokens(
-        _ tokens: [String],
-        in slice: Substring,
-        fullText: String
-    ) -> String.Index? {
-        var cursor = slice.endIndex
-        for (offset, expected) in tokens.reversed().enumerated() {
-            if offset > 0 {
-                var sawSeparator = false
-                while cursor > slice.startIndex {
-                    let prev = fullText.index(before: cursor)
-                    let ch = fullText[prev]
-                    if ch == " " || ch == "\t" || ch == "," {
-                        if ch == " " || ch == "\t" {
-                            sawSeparator = true
-                        }
-                        cursor = prev
-                    } else {
-                        break
-                    }
-                }
-                guard sawSeparator else { return nil }
-            }
-
-            let tokenEnd = cursor
-            while cursor > slice.startIndex {
-                let prev = fullText.index(before: cursor)
-                let ch = fullText[prev]
-                if ch.isLetter || ch.isNumber || ch == "'" || ch == "’" || ch == "_" {
-                    cursor = prev
-                } else {
-                    break
-                }
-            }
-            let actual = String(fullText[cursor..<tokenEnd])
-                .lowercased()
-                .replacingOccurrences(of: "’", with: "'")
-            guard actual == expected else { return nil }
-        }
-        return cursor
-    }
-
-    private static func trimTrailingSeparators(_ text: String) -> String {
-        var remaining = text
-        while let last = remaining.last, last == " " || last == "\t" {
-            remaining.removeLast()
-        }
-        while let last = remaining.last, last == "," || last == "-" || last == "—" || last == "–" {
-            remaining.removeLast()
-            while let ch = remaining.last, ch == " " || ch == "\t" {
-                remaining.removeLast()
-            }
-        }
-        return remaining
-    }
-
-    private func immediatelyPrecedingWord(before index: String.Index, in text: String) -> String? {
+    private static func immediatelyPrecedingWord(before index: String.Index, in text: String) -> String? {
         var cursor = index
         while cursor > text.startIndex {
             let prev = text.index(before: cursor)
@@ -311,7 +213,7 @@ public struct VoiceCommandProcessor: Sendable {
             .replacingOccurrences(of: "’", with: "'")
     }
 
-    private func immediatelyFollowingWord(after index: String.Index, in text: String) -> String? {
+    private static func immediatelyFollowingWord(after index: String.Index, in text: String) -> String? {
         var cursor = index
         while cursor < text.endIndex {
             let ch = text[cursor]

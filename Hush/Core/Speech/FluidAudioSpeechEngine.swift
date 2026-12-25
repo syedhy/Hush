@@ -24,7 +24,10 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
     public static let vadFallbackMinimumSamples: Int = 6_400 // 0.4 s at 16 kHz
     public static let vadFallbackMinimumRMS: Float = 0.0012
     public static let vadChunkSamples: Int = 4_096 // 256 ms at 16 kHz
-    public static let vadPaddingSamples: Int = 4_000 // 250 ms at 16 kHz
+    public static let vadPaddingSamples: Int = 7_200 // 450 ms pre-roll & hangover (matched to Handy)
+    public static let longFormTargetSeconds: Double = 30.0
+    public static let longFormMaxChunkSamples: Int = 40 * 16_000 // 40 s
+    public static let longFormMinChunkSamples: Int = 5 * 16_000 // 5 s
     public static let sileroVadBundleName = "silero-vad-unified-256ms-v6.2.1.mlmodelc"
 
     public struct SpeechGateDecision: Equatable, Sendable {
@@ -40,9 +43,12 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
     private var asrManager: AsrManager?
     private var vadManager: VadManager?
     private var loadedModelVersion: AsrModelVersion = .ultra
+    private var modelGeneration: UInt64 = 0
     private var isTranscribingPartial = false
+    private var isLoadingModels = false
     private var partialCompletionWaiters: [CheckedContinuation<Void, Never>] = []
     private var transcriptionCompletionWaiters: [CheckedContinuation<Void, Never>] = []
+    private var loadCompletionWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init() {}
 
@@ -54,18 +60,23 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
     /// Loads or switches the active FluidAudio ASR model without corrupting in-flight dictation.
     public func loadModels(asrDirectory: URL, vadModelDirectory: URL, modelID: String) async throws {
         // Wait for any in-flight dictation transcription or partial decode to finish before swapping models.
-        while case .transcribing = state {
-            await withCheckedContinuation { continuation in
-                transcriptionCompletionWaiters.append(continuation)
+        while true {
+            if case .transcribing = state {
+                await withCheckedContinuation { continuation in
+                    transcriptionCompletionWaiters.append(continuation)
+                }
+                continue
             }
-        }
-        while isTranscribingPartial {
-            await withCheckedContinuation { continuation in
-                partialCompletionWaiters.append(continuation)
+            if isTranscribingPartial {
+                await withCheckedContinuation { continuation in
+                    partialCompletionWaiters.append(continuation)
+                }
+                continue
             }
+            break
         }
 
-        if case .loading = state {
+        if isLoadingModels {
             throw SpeechEngineError.alreadyLoading
         }
 
@@ -75,8 +86,18 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
         let previousModelID = loadedModelID
         let previousModelInfo = modelInfo
         let hadLoadedModel = (previousAsr != nil && previousVad != nil)
+        let activeGeneration = modelGeneration
 
+        isLoadingModels = true
         state = .loading
+        defer {
+            isLoadingModels = false
+            let waiters = loadCompletionWaiters
+            loadCompletionWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
         ModelHub.offlineMode = true
 
         do {
@@ -103,6 +124,11 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
             let loadedAsrManager = AsrManager(config: .default)
             try await loadedAsrManager.loadModels(asrModels)
 
+            guard modelGeneration == activeGeneration else {
+                await loadedAsrManager.cleanup()
+                throw CancellationError()
+            }
+
             self.vadManager = loadedVadManager
             self.asrManager = loadedAsrManager
             self.loadedModelVersion = targetVersion
@@ -113,29 +139,47 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
             if let previousAsr, previousAsr !== loadedAsrManager {
                 await previousAsr.cleanup()
             }
+        } catch is CancellationError {
+            if modelGeneration == activeGeneration {
+                if hadLoadedModel {
+                    self.asrManager = previousAsr
+                    self.vadManager = previousVad
+                    self.loadedModelVersion = previousVersion
+                    self.loadedModelID = previousModelID
+                    self.modelInfoLock.withLock { $0 = previousModelInfo }
+                    self.state = .ready(previousModelInfo)
+                } else {
+                    self.state = .unloaded
+                }
+            }
+            throw CancellationError()
         } catch let engineError as SpeechEngineError {
-            if hadLoadedModel {
-                self.asrManager = previousAsr
-                self.vadManager = previousVad
-                self.loadedModelVersion = previousVersion
-                self.loadedModelID = previousModelID
-                self.modelInfoLock.withLock { $0 = previousModelInfo }
-                self.state = .ready(previousModelInfo)
-            } else {
-                self.state = .failed(engineError.localizedDescription)
+            if modelGeneration == activeGeneration {
+                if hadLoadedModel {
+                    self.asrManager = previousAsr
+                    self.vadManager = previousVad
+                    self.loadedModelVersion = previousVersion
+                    self.loadedModelID = previousModelID
+                    self.modelInfoLock.withLock { $0 = previousModelInfo }
+                    self.state = .ready(previousModelInfo)
+                } else {
+                    self.state = .failed(engineError.localizedDescription)
+                }
             }
             throw engineError
         } catch {
             let message = error.localizedDescription
-            if hadLoadedModel {
-                self.asrManager = previousAsr
-                self.vadManager = previousVad
-                self.loadedModelVersion = previousVersion
-                self.loadedModelID = previousModelID
-                self.modelInfoLock.withLock { $0 = previousModelInfo }
-                self.state = .ready(previousModelInfo)
-            } else {
-                self.state = .failed(message)
+            if modelGeneration == activeGeneration {
+                if hadLoadedModel {
+                    self.asrManager = previousAsr
+                    self.vadManager = previousVad
+                    self.loadedModelVersion = previousVersion
+                    self.loadedModelID = previousModelID
+                    self.modelInfoLock.withLock { $0 = previousModelInfo }
+                    self.state = .ready(previousModelInfo)
+                } else {
+                    self.state = .failed(message)
+                }
             }
             throw SpeechEngineError.modelLoadFailed(message)
         }
@@ -159,6 +203,10 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
     /// Maps a catalog model ID to FluidAudio's `AsrModelVersion`.
     public nonisolated static func asrModelVersion(for modelID: String) -> AsrModelVersion {
         switch modelID {
+        case ModelManifest.parakeetUltra.id:
+            return .ultra
+        case ModelManifest.phonon25.id:
+            return .phonon25
         case ModelManifest.parakeetV2.id:
             return .v2
         case ModelManifest.parakeetV3.id:
@@ -196,7 +244,7 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
         if case .transcribing = state {
             throw SpeechEngineError.alreadyTranscribing
         }
-        guard case .ready = state, let asrManager, let vadManager else {
+        guard case .ready = state, asrManager != nil, vadManager != nil else {
             throw SpeechEngineError.notLoaded
         }
 
@@ -237,8 +285,8 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
             }
         }
 
-        guard let activeAsr = self.asrManager ?? asrManager as AsrManager?,
-              let activeVad = self.vadManager ?? vadManager as VadManager?,
+        guard let activeAsr = self.asrManager,
+              let activeVad = self.vadManager,
               case .transcribing = state else {
             throw SpeechEngineError.notLoaded
         }
@@ -306,15 +354,52 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
     }
 
     public func unload() async {
-        await asrManager?.cleanup()
+        // Invalidate any in-flight load immediately so it discards its result on resume.
+        modelGeneration &+= 1
+
+        while true {
+            if case .transcribing = state {
+                await withCheckedContinuation { continuation in
+                    transcriptionCompletionWaiters.append(continuation)
+                }
+                continue
+            }
+            if isTranscribingPartial {
+                await withCheckedContinuation { continuation in
+                    partialCompletionWaiters.append(continuation)
+                }
+                continue
+            }
+            if isLoadingModels {
+                await withCheckedContinuation { continuation in
+                    loadCompletionWaiters.append(continuation)
+                }
+                continue
+            }
+            break
+        }
+
+        let managerToClean = asrManager
         asrManager = nil
         vadManager = nil
         loadedModelID = nil
         loadedModelVersion = .ultra
         state = .unloaded
-        let waiters = transcriptionCompletionWaiters
+        await managerToClean?.cleanup()
+
+        let txWaiters = transcriptionCompletionWaiters
         transcriptionCompletionWaiters.removeAll()
-        for waiter in waiters {
+        for waiter in txWaiters {
+            waiter.resume()
+        }
+        let partialWaiters = partialCompletionWaiters
+        partialCompletionWaiters.removeAll()
+        for waiter in partialWaiters {
+            waiter.resume()
+        }
+        let loadWaiters = loadCompletionWaiters
+        loadCompletionWaiters.removeAll()
+        for waiter in loadWaiters {
             waiter.resume()
         }
     }
@@ -357,7 +442,7 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
         vadManager: VadManager,
         checkCancellation: Bool
     ) async throws -> TranscriptionResult {
-        // Utterance-level Silero VAD gate: trim only leading/trailing silence with 250 ms padding.
+        // Utterance-level Silero VAD gate: trim only leading/trailing silence with 450 ms padding.
         // Never split mid-utterance pauses so Parakeet preserves punctuation and capitalization context.
         let vadResults = try await vadManager.process(samples)
         if checkCancellation && Task.isCancelled {
@@ -377,28 +462,138 @@ public actor FluidAudioSpeechEngine: SpeechEngine {
         let gatedSamples = Array(samples[sampleRange])
         let vadTrimmedDuration = Double(gatedSamples.count) / Self.expectedSampleRate
 
-        var decoderState = TdtDecoderState.make(decoderLayers: loadedModelVersion.decoderLayers)
+        // Long-form pause-aware chunking (Handy's strategy): audio <= 40 s is decoded in one piece;
+        // longer clips are split at the best Silero pause between 5–40 s (targeting ~30 s) so accuracy
+        // doesn't degrade on extended dictation.
+        let relativeVadProbs = vadResults.enumerated().compactMap { index, result -> (offsetSample: Int, probability: Float)? in
+            let chunkCenter = index * Self.vadChunkSamples + Self.vadChunkSamples / 2
+            guard sampleRange.contains(chunkCenter) else { return nil }
+            return (offsetSample: chunkCenter - sampleRange.lowerBound, probability: result.probability)
+        }
+        let chunkRanges = Self.planLongFormChunks(
+            sampleCount: gatedSamples.count,
+            vadProbabilities: relativeVadProbs
+        )
+
         let clock = ContinuousClock()
         let startInstant = clock.now
-        let asrResult = try await asrManager.transcribe(gatedSamples, decoderState: &decoderState)
+        var decodedChunks: [String] = []
+        decodedChunks.reserveCapacity(chunkRanges.count)
+
+        for chunkRange in chunkRanges {
+            if checkCancellation && Task.isCancelled {
+                return Self.emptyResult(audioDuration: audioDuration)
+            }
+            let chunkSamples = chunkRanges.count == 1 ? gatedSamples : Array(gatedSamples[chunkRange])
+            var decoderState = TdtDecoderState.make(decoderLayers: loadedModelVersion.decoderLayers)
+            let asrResult = try await asrManager.transcribe(chunkSamples, decoderState: &decoderState)
+            let trimmedChunk = asrResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedChunk.isEmpty {
+                decodedChunks.append(trimmedChunk)
+            }
+        }
+
         let elapsed = startInstant.duration(to: clock.now)
         let inferenceDuration =
             Double(elapsed.components.seconds) +
             Double(elapsed.components.attoseconds) / 1_000_000_000_000_000_000.0
 
+        let combinedText = decodedChunks.joined(separator: " ")
         let rtfx: Float = inferenceDuration > 0
             ? Float(vadTrimmedDuration / inferenceDuration)
-            : asrResult.rtfx
-        let hasText = !asrResult.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            : 0
+        let hasText = !combinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return TranscriptionResult(
-            text: asrResult.text,
+            text: combinedText,
             audioDuration: audioDuration,
             inferenceDuration: inferenceDuration,
             rtfx: rtfx,
             vadTrimmedDuration: vadTrimmedDuration,
             speechDetected: hasText
         )
+    }
+
+    /// Plans pause-aware chunk ranges for long audio (`> 40 s`), mirroring Handy's `chunking.rs`.
+    /// Clips `<= 40 s` are returned as a single unsplit range.
+    public nonisolated static func planLongFormChunks(
+        sampleCount: Int,
+        vadProbabilities: [(offsetSample: Int, probability: Float)]
+    ) -> [Range<Int>] {
+        guard sampleCount > longFormMaxChunkSamples else {
+            return sampleCount > 0 ? [0..<sampleCount] : []
+        }
+
+        let rate = expectedSampleRate
+        var cuts: [Int] = []
+        var start = 0
+
+        while sampleCount - start > longFormMaxChunkSamples {
+            let minCut = start + longFormMinChunkSamples
+            let maxCut = start + longFormMaxChunkSamples
+
+            // Group consecutive non-speech chunks into silence intervals and score their midpoints.
+            var best: (cut: Int, score: Double)?
+            var fallback: (cut: Int, score: Double)?
+            var silenceStart: Int?
+            var lastSampleInWindow: Int?
+
+            func scoreGap(gapStart: Int, gapEnd: Int) {
+                let cut = (gapStart + gapEnd) / 2
+                let gapSeconds = Double(gapEnd - gapStart) / rate
+                let position = Double(cut - start) / rate
+                let offTarget = position > longFormTargetSeconds
+                    ? 0.1 * (position - longFormTargetSeconds)
+                    : 0.05 * (longFormTargetSeconds - position)
+                let score = min(gapSeconds, 1.0) - offTarget
+                if sampleCount - cut >= longFormMinChunkSamples {
+                    if best == nil || score > best!.score {
+                        best = (cut, score)
+                    }
+                }
+                if fallback == nil || score > fallback!.score {
+                    fallback = (cut, score)
+                }
+            }
+
+            for entry in vadProbabilities {
+                let sample = entry.offsetSample
+                if sample < minCut { continue }
+                if sample > maxCut { break }
+                lastSampleInWindow = sample
+
+                if entry.probability < vadThreshold {
+                    if silenceStart == nil {
+                        silenceStart = sample
+                    }
+                } else if let gapStart = silenceStart {
+                    scoreGap(gapStart: gapStart, gapEnd: sample)
+                    silenceStart = nil
+                }
+            }
+
+            if let gapStart = silenceStart, let gapEnd = lastSampleInWindow, gapEnd >= gapStart {
+                scoreGap(gapStart: gapStart, gapEnd: min(maxCut, gapEnd))
+            }
+
+            let hardCut = (sampleCount - start < longFormMaxChunkSamples + longFormMinChunkSamples)
+                ? start + (sampleCount - start) / 2
+                : start + longFormMaxChunkSamples
+            let nextStart = best?.cut ?? fallback?.cut ?? hardCut
+            cuts.append(nextStart)
+            start = nextStart
+        }
+
+        var ranges: [Range<Int>] = []
+        var prev = 0
+        for cut in cuts {
+            ranges.append(prev..<cut)
+            prev = cut
+        }
+        if prev < sampleCount {
+            ranges.append(prev..<sampleCount)
+        }
+        return ranges
     }
 
     private nonisolated static func emptyResult(audioDuration: TimeInterval) -> TranscriptionResult {

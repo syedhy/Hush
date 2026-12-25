@@ -38,8 +38,11 @@ public struct ModelManifest: Sendable, Equatable {
     }
 
     public func downloadURL(for file: ModelFileSpec) -> URL {
-        let base = "https://huggingface.co/\(repository)/resolve/\(revision)/"
-        return URL(string: base + file.relativePath)!
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "huggingface.co"
+        components.path = "/\(repository)/resolve/\(revision)/\(file.relativePath)"
+        return components.url ?? URL(fileURLWithPath: "/\(repository)/resolve/\(revision)/\(file.relativePath)")
     }
 }
 
@@ -218,8 +221,21 @@ public struct ASRModelChoice: Identifiable, Sendable, Equatable, Hashable {
         manifest: .parakeetTdtCtc110m
     )
 
+    public static let phonon25 = ASRModelChoice(
+        id: ModelManifest.phonon25.id,
+        displayName: "Phonon 2.5 (ANE)",
+        technicalName: "Phonon 2.5 Multilingual",
+        shortDescription: "High-accuracy multilingual model optimized for the Apple Neural Engine.",
+        languagesSummary: "25 European languages",
+        badge: "New · ANE",
+        minimumMacOSMajorVersion: 15,
+        recommendedMinimumMemoryGB: 8,
+        manifest: .phonon25
+    )
+
     public static let allChoices: [ASRModelChoice] = [
         .ultra,
+        .phonon25,
         .fastEnglish,
         .multilingual,
         .compactMultilingual,
@@ -251,6 +267,111 @@ public struct ASRModelChoice: Identifiable, Sendable, Equatable, Hashable {
 // MARK: - Pinned Manifests
 
 extension ModelManifest {
+    /// Pinned Phonon 2.5 Multilingual CoreML manifest (`ferdinandl007/phonon-2.5-ane-coreml`).
+    public static let phonon25 = ModelManifest(
+        id: "phonon-2.5-ane-coreml",
+        repository: "ferdinandl007/phonon-2.5-ane-coreml",
+        revision: "4d5f810d67bedd1dd7053bf0a5c23ebb96ee4028",
+        files: [
+            ModelFileSpec(
+                relativePath: "Decoder.mlmodelc/analytics/coremldata.bin",
+                sizeBytes: 243,
+                checksum: .sha256("5b2525c711f8783b795b9f27224a49145c434ce09b95a344ef5b6aecc15ea08e")
+            ),
+            ModelFileSpec(
+                relativePath: "Decoder.mlmodelc/coremldata.bin",
+                sizeBytes: 554,
+                checksum: .sha256("a9a6b4564de276924dd979a0428a898d9ff7333866e59210043fffb436c0b354")
+            ),
+            ModelFileSpec(
+                relativePath: "Decoder.mlmodelc/model.mil",
+                sizeBytes: 13106,
+                checksum: .gitBlobSHA1("d9ad011f9643656b80a9d1493ce347ef7afed206")
+            ),
+            ModelFileSpec(
+                relativePath: "Decoder.mlmodelc/weights/weight.bin",
+                sizeBytes: 23604992,
+                checksum: .sha256("05181616ed1af70b2aad0463d08d1d73a245af4ccb6159df79994f28c135d9d6")
+            ),
+            ModelFileSpec(
+                relativePath: "Encoder.mlmodelc/analytics/coremldata.bin",
+                sizeBytes: 243,
+                checksum: .sha256("5812eb31d490f9d410534f980670ae801fba4d6e5ecacc8b37e6379871f7c851")
+            ),
+            ModelFileSpec(
+                relativePath: "Encoder.mlmodelc/coremldata.bin",
+                sizeBytes: 542,
+                checksum: .sha256("a7ddf1f4460ad25300a5e195af40c1c96f8aa6ef4ccd55bd9075c9bf72fbd428")
+            ),
+            ModelFileSpec(
+                relativePath: "Encoder.mlmodelc/model.mil",
+                sizeBytes: 1060999,
+                checksum: .gitBlobSHA1("503598c6d941915a04d4cce60d7ae47ef3eac2db")
+            ),
+            ModelFileSpec(
+                relativePath: "Encoder.mlmodelc/weights/weight.bin",
+                sizeBytes: 320127488,
+                checksum: .sha256("6c9789b02f98ae93203b780725c71d82dc67199e50eaedbc2ce15f9bd8a92dbe")
+            ),
+            ModelFileSpec(
+                relativePath: "JointDecisionv3.mlmodelc/analytics/coremldata.bin",
+                sizeBytes: 243,
+                checksum: .sha256("3458cd1aa9d45e6585a226bfc551ac546b4c92b95af9931134ba034a74ea8665")
+            ),
+            ModelFileSpec(
+                relativePath: "JointDecisionv3.mlmodelc/coremldata.bin",
+                sizeBytes: 586,
+                checksum: .sha256("5cdf3d930943ad5eb2021bd2382a73eaa1626e9cc64d54474e7711afca5d9679")
+            ),
+            ModelFileSpec(
+                relativePath: "JointDecisionv3.mlmodelc/model.mil",
+                sizeBytes: 11773,
+                checksum: .gitBlobSHA1("0a1945335dc6ddd1bf37bc412475c2327fc04238")
+            ),
+            ModelFileSpec(
+                relativePath: "JointDecisionv3.mlmodelc/weights/weight.bin",
+                sizeBytes: 12642764,
+                checksum: .sha256("5f922e335bc57174645fd6ede581395f1ae846f7227898301b5a1a7585f4ab45")
+            ),
+            ModelFileSpec(
+                relativePath: "Preprocessor.mlmodelc/analytics/coremldata.bin",
+                sizeBytes: 243,
+                checksum: .sha256("c9beeb989c8d66f8be11df59bc6df277ec76cee404f6865b46243835ef562f6d")
+            ),
+            ModelFileSpec(
+                relativePath: "Preprocessor.mlmodelc/coremldata.bin",
+                sizeBytes: 486,
+                checksum: .sha256("dbde3f2300842c1fd51ef3ff948a0bcffe65ffd2dca10707f2509f32c1d65b1d")
+            ),
+            ModelFileSpec(
+                relativePath: "Preprocessor.mlmodelc/metadata.json",
+                sizeBytes: 2841,
+                checksum: .gitBlobSHA1("06162c58cf2f5343a0e60f36f843bcdf3cc58527")
+            ),
+            ModelFileSpec(
+                relativePath: "Preprocessor.mlmodelc/model.mil",
+                sizeBytes: 28181,
+                checksum: .gitBlobSHA1("f987e2479228436c49189aa47edb376db74dcff5")
+            ),
+            ModelFileSpec(
+                relativePath: "Preprocessor.mlmodelc/weights/weight.bin",
+                sizeBytes: 491072,
+                checksum: .sha256("129b76e3aeafa8afa3ea76d995b964b145fe83700d579f6ff42c4c38fa0968ea")
+            ),
+            ModelFileSpec(
+                relativePath: "parakeet_vocab.json",
+                sizeBytes: 143080,
+                checksum: .gitBlobSHA1("35808bc2ec37f995050956dd92de791a8ca3eeeb")
+            )
+        ],
+        requiredCompiledBundles: [
+            "Preprocessor.mlmodelc",
+            "Encoder.mlmodelc",
+            "Decoder.mlmodelc",
+            "JointDecisionv3.mlmodelc"
+        ]
+    )
+
     /// Pinned Parakeet Ultra CoreML manifest (`FluidInference/parakeet-ultra-coreml`).
     public static let parakeetUltra = ModelManifest(
         id: "parakeet-ultra-coreml",
@@ -864,8 +985,6 @@ public final class ModelManager {
     @ObservationIgnored
     private let session: URLSession
     @ObservationIgnored
-    private var activeTask: Task<Void, Never>?
-    @ObservationIgnored
     private var activeDownloadTask: Task<Void, Error>?
     @ObservationIgnored
     private var activeDownloadID: UUID?
@@ -1064,6 +1183,7 @@ public final class ModelManager {
             return
         }
 
+        let priorTask = activeDownloadTask
         cancelDownload()
 
         let downloadID = UUID()
@@ -1072,6 +1192,13 @@ public final class ModelManager {
         modelDownloadProgress[id] = 0.0
         activeDownloadError = nil
         state = .downloading(progress: 0.0, currentFile: targetManifest.id)
+
+        if let priorTask {
+            _ = try? await priorTask.value
+            guard activeDownloadID == downloadID else {
+                throw CancellationError()
+            }
+        }
 
         let root = modelsRootDirectory
         let vad = vadManifest
@@ -1119,7 +1246,7 @@ public final class ModelManager {
                 let stagingRoot = root.appendingPathComponent(".staging", isDirectory: true)
                 try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
                 let stagingDir = stagingRoot.appendingPathComponent(
-                    "\(manifest.id)-\(UUID().uuidString)",
+                    "\(manifest.id)-\(manifest.revision)",
                     isDirectory: true
                 )
                 try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
@@ -1150,15 +1277,20 @@ public final class ModelManager {
 
                     try Self.verifyStagedManifest(manifest, at: stagingDir)
                     try Self.promoteStagedDirectory(stagingDir, to: finalDir)
-                } catch {
-                    try? FileManager.default.removeItem(at: stagingDir)
-                    throw error
+                } catch let err as ModelManagerError {
+                    switch err {
+                    case .checksumMismatch, .invalidCompiledBundle, .fileSizeMismatch:
+                        // Remove corrupted staged artifacts so the next retry starts clean.
+                        try? FileManager.default.removeItem(at: stagingDir)
+                    default:
+                        break
+                    }
+                    throw err
                 }
             }
         }
 
         activeDownloadTask = task
-        activeTask = nil
         do {
             try await withTaskCancellationHandler {
                 try await task.value
@@ -1209,8 +1341,6 @@ public final class ModelManager {
         activeDownloadID = nil
         activeDownloadTask?.cancel()
         activeDownloadTask = nil
-        activeTask?.cancel()
-        activeTask = nil
         downloadingModelID = nil
         if let currentID {
             modelDownloadProgress.removeValue(forKey: currentID)
@@ -1494,6 +1624,17 @@ extension ModelManager {
             try? fm.removeItem(at: partialURL)
             fm.createFile(atPath: partialURL.path, contents: nil)
         case 206:
+            guard existingBytes > 0,
+                  let contentRange = httpResponse.value(forHTTPHeaderField: "Content-Range"),
+                  Self.isValidContentRange(contentRange, expectedStart: existingBytes) else {
+                try? fm.removeItem(at: partialURL)
+                try? fm.removeItem(at: etagURL)
+                let detail = httpResponse.value(forHTTPHeaderField: "Content-Range") ?? "missing"
+                throw ModelManagerError.downloadFailed(
+                    file: file.relativePath,
+                    reason: "Invalid Content-Range header (\(detail)) on HTTP 206 response."
+                )
+            }
             isResumedPartial = true
         default:
             throw ModelManagerError.invalidHTTPStatus(file: file.relativePath, statusCode: httpResponse.statusCode)
@@ -1556,6 +1697,16 @@ extension ModelManager {
         }
         try fm.moveItem(at: partialURL, to: destinationURL)
         try? fm.removeItem(at: etagURL)
+    }
+
+    private nonisolated static func isValidContentRange(_ header: String, expectedStart: Int64) -> Bool {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes ") else { return false }
+        let rest = trimmed.dropFirst(6)
+        guard let dashIndex = rest.firstIndex(of: "-") else { return false }
+        let startString = rest[..<dashIndex].trimmingCharacters(in: .whitespaces)
+        guard let start = Int64(startString) else { return false }
+        return start == expectedStart
     }
 
     private nonisolated static func looksLikeHTML(_ data: Data) -> Bool {

@@ -418,6 +418,7 @@ protocol HotkeyControlling: AnyObject, AppResource {
     var trigger: HotkeyTrigger { get set }
     var triggerMode: HotkeyTriggerMode { get set }
     var isDictationActive: Bool { get set }
+    var blockReturnWhileLiveTyping: Bool { get set }
     var activeTargetPID: pid_t? { get set }
     var shouldCaptureEscape: (@Sendable () -> Bool)? { get set }
     var onManualKeyboardEdit: (@MainActor () -> Void)? { get set }
@@ -432,6 +433,10 @@ extension HotkeyControlling {
     var rewriteBinding: HotkeyBinding? { nil }
     var activeTargetPID: pid_t? {
         get { nil }
+        set {}
+    }
+    var blockReturnWhileLiveTyping: Bool {
+        get { false }
         set {}
     }
     var shouldCaptureEscape: (@Sendable () -> Bool)? {
@@ -1021,7 +1026,7 @@ struct HotkeyStateMachine: Sendable {
                 events: [.pressed(trigger: trigger, receivedAt: rawEvent.receivedAt)]
             )
         } else {
-            guard !maskedModifiers.contains(requiredModifier) else {
+            guard rawEvent.keyCode == targetKeyCode || !maskedModifiers.contains(requiredModifier) else {
                 return HotkeyStateMachineOutput(shouldSwallow: false)
             }
             isPressed = false
@@ -1088,6 +1093,7 @@ protocol HotkeyTapBackend: AnyObject, Sendable {
     func updateDictationActive(_ isActive: Bool)
     func updateActiveTargetPID(_ pid: pid_t?)
     func updateShouldCaptureEscape(_ predicate: (@Sendable () -> Bool)?)
+    func updateBlockReturnWhileLiveTyping(_ enabled: Bool)
     func forceRelease(reason: HotkeyReleaseReason) -> HotkeyEvent?
     func stop()
 }
@@ -1096,6 +1102,7 @@ extension HotkeyTapBackend {
     func updateRewriteBinding(_ binding: HotkeyBinding?) {}
     func updateActiveTargetPID(_ pid: pid_t?) {}
     func updateShouldCaptureEscape(_ predicate: (@Sendable () -> Bool)?) {}
+    func updateBlockReturnWhileLiveTyping(_ enabled: Bool) {}
 }
 
 /// Thread-safe `CGEventTap` backend running on a dedicated `.userInteractive` `CFRunLoop` thread.
@@ -1104,6 +1111,8 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
         var machine: HotkeyStateMachine
         var activeTargetPID: pid_t? = nil
         var shouldCaptureEscape: (@Sendable () -> Bool)? = nil
+        var blockReturnWhileLiveTyping: Bool = false
+        var swallowedReturnKeyCodes: Set<UInt16> = []
         var isStopping: Bool = false
     }
 
@@ -1122,6 +1131,9 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
         triggerMode: HotkeyTriggerMode,
         rewriteBinding: HotkeyBinding?,
         isDictationActive: Bool,
+        activeTargetPID: pid_t?,
+        shouldCaptureEscape: (@Sendable () -> Bool)?,
+        blockReturnWhileLiveTyping: Bool,
         signalContinuation: AsyncStream<HotkeyTapSignal>.Continuation
     ) {
         self.mode = mode
@@ -1132,7 +1144,10 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
                     triggerMode: triggerMode,
                     rewriteBinding: rewriteBinding,
                     isDictationActive: isDictationActive
-                )
+                ),
+                activeTargetPID: activeTargetPID,
+                shouldCaptureEscape: shouldCaptureEscape,
+                blockReturnWhileLiveTyping: blockReturnWhileLiveTyping
             )
         )
         self.signalContinuation = signalContinuation
@@ -1151,6 +1166,9 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
         triggerMode: HotkeyTriggerMode = .toggle,
         rewriteBinding: HotkeyBinding? = nil,
         isDictationActive: Bool,
+        activeTargetPID: pid_t? = nil,
+        shouldCaptureEscape: (@Sendable () -> Bool)? = nil,
+        blockReturnWhileLiveTyping: Bool = false,
         signalContinuation: AsyncStream<HotkeyTapSignal>.Continuation
     ) -> CGEventTapBackend? {
         let backend = CGEventTapBackend(
@@ -1159,6 +1177,9 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
             triggerMode: triggerMode,
             rewriteBinding: rewriteBinding,
             isDictationActive: isDictationActive,
+            activeTargetPID: activeTargetPID,
+            shouldCaptureEscape: shouldCaptureEscape,
+            blockReturnWhileLiveTyping: blockReturnWhileLiveTyping,
             signalContinuation: signalContinuation
         )
         return backend.launchRunLoopThread() ? backend : nil
@@ -1202,6 +1223,12 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
         }
     }
 
+    func updateBlockReturnWhileLiveTyping(_ enabled: Bool) {
+        stateLock.withLock { state in
+            state.blockReturnWhileLiveTyping = enabled
+        }
+    }
+
     func forceRelease(reason: HotkeyReleaseReason) -> HotkeyEvent? {
         let now = ContinuousClock.now
         return stateLock.withLock { state in
@@ -1209,21 +1236,27 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
         }
     }
 
+    private struct TapHandles: @unchecked Sendable {
+        var port: CFMachPort?
+        var loop: CFRunLoop?
+    }
+
     func stop() {
-        stateLock.withLock { state in
+        let handles = stateLock.withLock { state -> TapHandles in
             state.isStopping = true
+            state.swallowedReturnKeyCodes.removeAll()
+            return handleLock.withLock {
+                let current = TapHandles(port: tapPort, loop: runLoop)
+                tapPort = nil
+                runLoop = nil
+                return current
+            }
         }
-        let (port, loop) = handleLock.withLock {
-            let handles = (tapPort, runLoop)
-            tapPort = nil
-            runLoop = nil
-            return handles
-        }
-        if let port {
+        if let port = handles.port {
             CGEvent.tapEnable(tap: port, enable: false)
             CFMachPortInvalidate(port)
         }
-        if let loop {
+        if let loop = handles.loop {
             CFRunLoopStop(loop)
         }
     }
@@ -1268,17 +1301,22 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
             }
 
             let currentRunLoop = CFRunLoopGetCurrent()
-            let stoppedEarly = self.stateLock.withLock { $0.isStopping }
+            let pendingHandles = TapHandles(port: port, loop: currentRunLoop)
+            let stoppedEarly = self.stateLock.withLock { state -> Bool in
+                if state.isStopping {
+                    return true
+                }
+                self.handleLock.withLock {
+                    self.tapPort = pendingHandles.port
+                    self.runLoop = pendingHandles.loop
+                }
+                return false
+            }
             if stoppedEarly {
                 CFMachPortInvalidate(port)
                 startupBox.withLock { $0 = false }
                 startupSemaphore.signal()
                 return
-            }
-
-            self.handleLock.withLock {
-                self.tapPort = port
-                self.runLoop = currentRunLoop
             }
 
             CFRunLoopAddSource(currentRunLoop, source, .commonModes)
@@ -1317,18 +1355,33 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
 
         let probePlan = stateLock.withLock { state -> (
             isStopping: Bool,
+            swallowReturnKeyUp: Bool,
+            checkReturnKeyDown: Bool,
             checkEscape: Bool,
             checkManualEdit: Bool,
             targetPID: pid_t?,
             customEscapeCheck: (@Sendable () -> Bool)?
         ) in
             if state.isStopping {
-                return (true, false, false, nil, nil)
+                return (true, false, false, false, false, nil, nil)
+            }
+            let isReturnKey = rawEvent.keyCode == UInt16(kVK_Return) || rawEvent.keyCode == UInt16(kVK_ANSI_KeypadEnter)
+            if isReturnKey && rawEvent.userData != HotkeyStateMachine.syntheticEventUserData {
+                if rawEvent.kind == .keyUp, state.swallowedReturnKeyCodes.remove(rawEvent.keyCode) != nil {
+                    return (false, true, false, false, false, nil, nil)
+                }
+                if mode == .activeFilter,
+                   state.blockReturnWhileLiveTyping,
+                   state.machine.isDictationActive,
+                   rawEvent.kind == .keyDown,
+                   rawEvent.modifiers.intersection(.relevantMask).isEmpty {
+                    return (false, false, true, false, false, state.activeTargetPID, nil)
+                }
             }
             guard state.machine.isDictationActive,
                   rawEvent.userData != HotkeyStateMachine.syntheticEventUserData,
                   rawEvent.kind == .keyDown else {
-                return (false, false, false, nil, nil)
+                return (false, false, false, false, false, nil, nil)
             }
             let masked = rawEvent.modifiers.intersection(.relevantMask)
             let isEscape = HotkeyValidation.isEscapeKey(keyCode: rawEvent.keyCode)
@@ -1337,6 +1390,8 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
                 && !state.machine.matchesPrimaryOrRewrite(keyCode: rawEvent.keyCode, modifiers: masked)
             return (
                 false,
+                false,
+                false,
                 isEscape,
                 isCandidateEdit,
                 state.activeTargetPID,
@@ -1344,11 +1399,39 @@ private final class CGEventTapBackend: HotkeyTapBackend, @unchecked Sendable {
             )
         }
 
+        if probePlan.swallowReturnKeyUp {
+            return nil
+        }
+
         guard !probePlan.isStopping else {
             return Unmanaged.passUnretained(event)
         }
 
         // Evaluate window/frontmost checks outside stateLock to avoid holding the lock during WindowServer calls.
+        if probePlan.checkReturnKeyDown {
+            let allowReturnSwallow = HotkeyService.shouldSwallowLiveTypingReturn(
+                mode: mode,
+                blockReturnWhileLiveTyping: true,
+                isDictationActive: true,
+                modifiers: rawEvent.modifiers,
+                targetPID: probePlan.targetPID
+            )
+            if allowReturnSwallow {
+                let swallowed = stateLock.withLock { state -> Bool in
+                    guard !state.isStopping,
+                          state.blockReturnWhileLiveTyping,
+                          state.machine.isDictationActive else {
+                        return false
+                    }
+                    state.swallowedReturnKeyCodes.insert(rawEvent.keyCode)
+                    return true
+                }
+                if swallowed {
+                    return nil
+                }
+            }
+        }
+
         let allowEscapeCapture: Bool? = probePlan.checkEscape
             ? (probePlan.customEscapeCheck?()
                 ?? HotkeyService.defaultShouldCaptureEscape(targetPID: probePlan.targetPID))
@@ -1551,6 +1634,30 @@ final class HotkeyService: HotkeyControlling {
         return true
     }
 
+    /// Pure gating check deciding whether an unmodified `Return` / `Keypad Enter` should be
+    /// swallowed during active live-typing dictation for the targeted foreground application.
+    nonisolated static func shouldSwallowLiveTypingReturn(
+        mode: HotkeyTapMode,
+        blockReturnWhileLiveTyping: Bool,
+        isDictationActive: Bool,
+        modifiers: HotkeyModifiers,
+        targetPID: pid_t?,
+        frontmostPID: pid_t? = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+        launcherOverlayVisible: Bool = isLauncherOverlayVisible()
+    ) -> Bool {
+        guard mode == .activeFilter,
+              blockReturnWhileLiveTyping,
+              isDictationActive,
+              modifiers.intersection(.relevantMask).isEmpty,
+              !launcherOverlayVisible else {
+            return false
+        }
+        guard let targetPID else {
+            return true
+        }
+        return frontmostPID == targetPID
+    }
+
     /// Default check determining whether manual keyboard edits during dictation belong to the target app.
     nonisolated static func defaultShouldDetectManualEdit(targetPID: pid_t?) -> Bool {
         if isLauncherOverlayVisible() {
@@ -1623,6 +1730,15 @@ final class HotkeyService: HotkeyControlling {
         }
     }
 
+    /// When `true` (active live-typing dictation), swallows physical `Return` / `Keypad Enter`
+    /// so the user cannot accidentally send a message before live typing finishes cleaning up.
+    @ObservationIgnored
+    var blockReturnWhileLiveTyping: Bool = false {
+        didSet {
+            backend?.updateBlockReturnWhileLiveTyping(blockReturnWhileLiveTyping)
+        }
+    }
+
     /// Process identifier of the app that owns the active dictation target field, if known.
     @ObservationIgnored
     var activeTargetPID: pid_t? = nil {
@@ -1662,6 +1778,8 @@ final class HotkeyService: HotkeyControlling {
     @ObservationIgnored
     private var allowListenOnlyFallback: Bool = false
 
+    @ObservationIgnored
+    private let usesLiveCGEventTap: Bool
     @ObservationIgnored
     private var backend: (any HotkeyTapBackend)?
     @ObservationIgnored
@@ -1715,6 +1833,7 @@ final class HotkeyService: HotkeyControlling {
             observeSystemNotifications: observeSystemNotifications,
             watchdogInterval: .milliseconds(150),
             systemInputProbe: { HotkeySystemInputSnapshot.live(for: $0) },
+            usesLiveCGEventTap: true,
             backendFactory: { mode, trigger, triggerMode, isDictationActive, continuation in
                 CGEventTapBackend.start(
                     mode: mode,
@@ -1737,6 +1856,7 @@ final class HotkeyService: HotkeyControlling {
         observeSystemNotifications: Bool = true,
         watchdogInterval: Duration = .milliseconds(150),
         systemInputProbe: @escaping SystemInputProbe,
+        usesLiveCGEventTap: Bool = false,
         backendFactory: @escaping BackendFactory
     ) {
         self.permissionsService = permissionsService ?? PermissionsService()
@@ -1747,6 +1867,7 @@ final class HotkeyService: HotkeyControlling {
         self.watchdogInterval = watchdogInterval
         self.systemInputProbe = systemInputProbe
         self.backendFactory = backendFactory
+        self.usesLiveCGEventTap = usesLiveCGEventTap
 
         var capturedContinuation: AsyncStream<HotkeyEvent>.Continuation?
         self.events = AsyncStream { continuation in
@@ -1893,15 +2014,35 @@ final class HotkeyService: HotkeyControlling {
             return
         }
 
-        guard let newBackend = backendFactory(desiredMode, trigger, triggerMode, isDictationActive, continuation) else {
+        let createdBackend: (any HotkeyTapBackend)?
+        if usesLiveCGEventTap {
+            createdBackend = CGEventTapBackend.start(
+                mode: desiredMode,
+                trigger: trigger,
+                triggerMode: triggerMode,
+                rewriteBinding: rewriteBinding,
+                isDictationActive: isDictationActive,
+                activeTargetPID: activeTargetPID,
+                shouldCaptureEscape: shouldCaptureEscape,
+                blockReturnWhileLiveTyping: blockReturnWhileLiveTyping,
+                signalContinuation: continuation
+            )
+        } else {
+            createdBackend = backendFactory(desiredMode, trigger, triggerMode, isDictationActive, continuation)
+        }
+
+        guard let newBackend = createdBackend else {
             continuation.finish()
             state = .failed("Unable to create global keyboard event tap.")
             return
         }
 
-        newBackend.updateRewriteBinding(rewriteBinding)
-        newBackend.updateActiveTargetPID(activeTargetPID)
-        newBackend.updateShouldCaptureEscape(shouldCaptureEscape)
+        if !usesLiveCGEventTap {
+            newBackend.updateRewriteBinding(rewriteBinding)
+            newBackend.updateActiveTargetPID(activeTargetPID)
+            newBackend.updateShouldCaptureEscape(shouldCaptureEscape)
+            newBackend.updateBlockReturnWhileLiveTyping(blockReturnWhileLiveTyping)
+        }
         backend = newBackend
         state = .active(mode: desiredMode, isPressed: false)
 

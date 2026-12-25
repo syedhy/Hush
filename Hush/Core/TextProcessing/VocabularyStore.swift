@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Distinguishes spelling/name hints from spoken phrase expansions.
 public enum VocabularyKind: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
@@ -43,6 +44,8 @@ public struct VocabularyEntry: Identifiable, Codable, Equatable, Hashable, Senda
 /// Supports deterministic longest-match-first replacement (`apply(to:)`) and lightweight
 /// fuzzy/phonetic hint selection (`relevantHints(for:maxCount:)`) for on-device AI context prompts.
 public final class VocabularyStore: Sendable {
+    private static let logger = Logger(subsystem: "com.hyder.Hush", category: "VocabularyStore")
+
     private struct PersistedVocabularyFile: Codable, Sendable {
         var version: Int
         var updatedAt: Date
@@ -218,13 +221,18 @@ public final class VocabularyStore: Sendable {
         guard !accepted.isEmpty else {
             return text
         }
+        return assembleReplacements(in: text, accepted: accepted)
+    }
 
-        accepted.sort { $0.range.lowerBound < $1.range.lowerBound }
-
+    private static func assembleReplacements(
+        in text: String,
+        accepted: [(range: Range<String.Index>, replacement: String)]
+    ) -> String {
+        let sorted = accepted.sorted { $0.range.lowerBound < $1.range.lowerBound }
         var output = String()
         output.reserveCapacity(text.count)
         var cursor = text.startIndex
-        for match in accepted {
+        for match in sorted {
             output.append(contentsOf: text[cursor..<match.range.lowerBound])
             output.append(match.replacement)
             cursor = match.range.upperBound
@@ -325,6 +333,12 @@ public final class VocabularyStore: Sendable {
             }
             return try decoder.decode([VocabularyEntry].self, from: data)
         } catch {
+            let timestamp = Int64(Date().timeIntervalSince1970)
+            let backupURL = url
+                .deletingLastPathComponent()
+                .appendingPathComponent("\(url.lastPathComponent).corrupt-\(timestamp)", isDirectory: false)
+            logger.error("Corrupt JSON at \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public). Backing up to \(backupURL.lastPathComponent, privacy: .public).")
+            try? FileManager.default.moveItem(at: url, to: backupURL)
             return []
         }
     }
@@ -489,8 +503,8 @@ public final class VocabularyStore: Sendable {
     }
 
     private static func levenshteinDistance(_ lhs: String, _ rhs: String, limit: Int) -> Int {
-        let a = Array(lhs.utf8)
-        let b = Array(rhs.utf8)
+        let a = Array(lhs)
+        let b = Array(rhs)
         if a == b { return 0 }
         if a.isEmpty { return b.count }
         if b.isEmpty { return a.count }

@@ -11,7 +11,8 @@ struct HushApp: App {
         .defaultSize(width: 780, height: 640)
 
         Settings {
-            SettingsPlaceholderView()
+            SettingsPlaceholderView(appState: appDelegate.appState)
         }
+        .defaultSize(width: 860, height: 780)
     }
 }

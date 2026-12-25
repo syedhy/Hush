@@ -4,18 +4,24 @@ import SwiftUI
 
 struct SettingsPlaceholderView: View {
     var appState: AppState? = nil
+    var showsPaperBackground: Bool = true
 
     var body: some View {
         ZStack {
-            DoodlePaperBackground()
+            if showsPaperBackground {
+                DoodlePaperBackground()
+            }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if let appState {
+                        DictationModeHeroCard(appState: appState)
+                    }
+
                     writingAndSoundCard
 
                     if let appState {
                         KeyboardShortcutsSettingsCard(appState: appState)
-                        HandsFreeWakeWordCard(appState: appState)
                         BackgroundAndStartupCard(appState: appState)
                         DictionaryAndSnippetsCard(appState: appState)
                         PermissionsReadinessCard(appState: appState)
@@ -31,7 +37,12 @@ struct SettingsPlaceholderView: View {
         }
         .preferredColorScheme(.light)
         .navigationTitle("Settings")
-        .frame(minWidth: 520, minHeight: 400)
+        .frame(
+            minWidth: showsPaperBackground ? 640 : 520,
+            idealWidth: showsPaperBackground ? 860 : nil,
+            minHeight: showsPaperBackground ? 620 : 400,
+            idealHeight: showsPaperBackground ? 780 : nil
+        )
     }
 
     // MARK: - Writing & Sound Card
@@ -122,9 +133,9 @@ private struct ActiveSettingsRows: View {
             DoodleRowDivider()
 
             DoodleToggleRow(
-                title: "Live typing",
-                subtitle: "Type words as you speak. Off by default because live re-checking and cleanup can jump back and forth and feel distracting.",
-                isOn: $appState.isLiveTypingEnabled,
+                title: "Append trailing space",
+                subtitle: "Adds a space after pasted dictation so consecutive sentences chain naturally.",
+                isOn: $appState.appendTrailingSpace,
                 accent: HushTheme.brandAccent
             )
 
@@ -137,6 +148,164 @@ private struct ActiveSettingsRows: View {
                 accent: HushTheme.brandAccent
             )
         }
+    }
+}
+
+// MARK: - Defining Dictation Mode Hero Card (Instant Paste vs Live Typing)
+
+private struct DictationModeHeroCard: View {
+    @Bindable var appState: AppState
+
+    var body: some View {
+        DoodlePanel(background: DoodleTheme.Colors.surfaceButter.opacity(0.65), padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "text.cursor")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(HushTheme.brandAccent)
+                        .frame(width: 30, height: 30)
+                        .background(DoodleTheme.Colors.surfaceSage, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(HushTheme.brandAccent.opacity(0.35), lineWidth: 1)
+                        )
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Dictation Mode")
+                            .font(.system(size: 18, weight: .black, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink)
+                        Text("Choose how Hush delivers your words — this shapes your whole experience.")
+                            .font(.system(size: 12.5, weight: .medium, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.68))
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Text(appState.isLiveTypingEnabled ? "Live Typing" : "Instant Paste")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundStyle(appState.isLiveTypingEnabled ? DoodleTheme.Colors.ink : HushTheme.brandAccent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            appState.isLiveTypingEnabled
+                                ? DoodleTheme.Colors.surfaceBlue
+                                : DoodleTheme.Colors.surfaceSage,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(
+                                    appState.isLiveTypingEnabled
+                                        ? DoodleTheme.Colors.blue.opacity(0.45)
+                                        : HushTheme.brandAccent.opacity(0.45),
+                                    lineWidth: 1
+                                )
+                        )
+                }
+
+                HStack(alignment: .top, spacing: 12) {
+                    modeOptionCard(
+                        title: "Instant Paste",
+                        badge: "Recommended",
+                        symbol: "bolt.fill",
+                        accent: HushTheme.brandAccent,
+                        selectedTint: DoodleTheme.Colors.surfaceSage,
+                        description: "Speak freely, then press your shortcut to paste the clean final text all at once.",
+                        isSelected: !appState.isLiveTypingEnabled
+                    ) {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                            appState.isLiveTypingEnabled = false
+                        }
+                    }
+
+                    modeOptionCard(
+                        title: "Live Typing",
+                        badge: "Real-Time",
+                        symbol: "character.cursor.ibeam",
+                        accent: DoodleTheme.Colors.blue,
+                        selectedTint: DoodleTheme.Colors.surfaceBlue,
+                        description: "Types words as you speak. Can feel jarring as the AI fixes words in real time, and blocks Enter until finished.",
+                        isSelected: appState.isLiveTypingEnabled
+                    ) {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                            appState.isLiveTypingEnabled = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func modeOptionCard(
+        title: String,
+        badge: String,
+        symbol: String,
+        accent: Color,
+        selectedTint: Color,
+        description: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(isSelected ? accent : DoodleTheme.Colors.ink.opacity(0.55))
+                        .frame(width: 26, height: 26)
+                        .background(
+                            (isSelected ? accent.opacity(0.15) : DoodleTheme.Colors.paperWarm),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+
+                    Text(title)
+                        .font(.system(size: 14.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(DoodleTheme.Colors.ink)
+
+                    Text(badge)
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .foregroundStyle(isSelected ? accent : DoodleTheme.Colors.ink.opacity(0.55))
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(
+                            (isSelected ? accent.opacity(0.12) : DoodleTheme.Colors.paperWarm),
+                            in: Capsule()
+                        )
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(isSelected ? accent : DoodleTheme.Colors.ink.opacity(0.24))
+                }
+
+                Text(description)
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.72))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isSelected ? selectedTint : DoodleTheme.Colors.paperBright,
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(
+                        isSelected ? accent : DoodleTheme.Colors.ink.opacity(0.14),
+                        lineWidth: isSelected ? 2.0 : 1.0
+                    )
+            )
+            .shadow(
+                color: isSelected ? accent.opacity(0.14) : .clear,
+                radius: 6,
+                x: 0,
+                y: 2
+            )
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -158,6 +327,17 @@ private final class KeyDownMonitorController {
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let keyCode = event.keyCode
             let modifiers = HotkeyModifiers.from(event.modifierFlags)
+            // Always allow standard window close / quit shortcuts through while recording.
+            if modifiers.contains(.command),
+               !modifiers.contains(.control),
+               !modifiers.contains(.option),
+               !modifiers.contains(.shift),
+               (keyCode == UInt16(kVK_ANSI_W) || keyCode == UInt16(kVK_ANSI_Q)) {
+                MainActor.assumeIsolated {
+                    onCancel()
+                }
+                return event
+            }
             MainActor.assumeIsolated {
                 if keyCode == UInt16(kVK_Escape) {
                     onCancel()
@@ -205,7 +385,36 @@ private struct KeyboardShortcutsSettingsCard: View {
 
                 DoodleRowDivider()
 
-                // Row 2: Cancel & Copy (its own clear row)
+                // Row 2: Activation mode (Press to toggle vs Hold to talk)
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Activation Mode")
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink)
+                            .lineLimit(1)
+
+                        Text(appState.shortcutActivationMode.description)
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 10)
+
+                    Picker("", selection: $appState.shortcutActivationMode) {
+                        ForEach(ShortcutActivationPreference.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 165)
+                }
+                .padding(.vertical, 8)
+
+                DoodleRowDivider()
+
+                // Row 3: Cancel & Copy (its own clear row)
                 cancelAndCopyShortcutRow
             }
         }
@@ -345,165 +554,6 @@ private struct KeyboardShortcutsSettingsCard: View {
     }
 }
 
-// MARK: - Hands-Free Wake Word Card (Opt-In)
-
-private struct HandsFreeWakeWordCard: View {
-    @Bindable var appState: AppState
-
-    @State private var phraseDraft = ""
-    @FocusState private var isPhraseFieldFocused: Bool
-
-    private var wakeWordEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { appState.wakeWordEnabled },
-            set: { newValue in
-                Task {
-                    await appState.setWakeWordEnabled(newValue)
-                }
-            }
-        )
-    }
-
-    private var trimmedDraft: String {
-        phraseDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var hasUnsavedPhraseChange: Bool {
-        let candidate = trimmedDraft.isEmpty ? WakeWordService.defaultWakePhrase : trimmedDraft
-        return candidate != appState.wakeWordPhrase
-    }
-
-    private var stopPhraseStem: String {
-        let source = trimmedDraft.isEmpty ? appState.wakeWordPhrase : trimmedDraft
-        let words = source
-            .split(whereSeparator: { $0.isWhitespace || $0.isPunctuation })
-            .map { $0.lowercased() }
-        return words.last.flatMap { $0.isEmpty ? nil : $0 } ?? "hush"
-    }
-
-    var body: some View {
-        DoodlePanel(background: DoodleTheme.Colors.paperBright, padding: 20) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
-                    Image(systemName: "waveform.and.mic")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(HushTheme.brandAccent)
-
-                    Text("Hands-Free")
-                        .font(.system(size: 17, weight: .bold, design: .rounded))
-                        .foregroundStyle(DoodleTheme.Colors.ink)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 8)
-
-                    if appState.wakeWordIsListening {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(HushTheme.brandAccent)
-                                .frame(width: 7, height: 7)
-                            Text("Listening locally")
-                                .font(.system(size: 11, weight: .bold, design: .rounded))
-                                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.84))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(DoodleTheme.Colors.surfaceSage, in: Capsule())
-                        .overlay(
-                            Capsule()
-                                .stroke(HushTheme.brandAccent.opacity(0.45), lineWidth: DoodleTheme.Stroke.hairline)
-                        )
-                    }
-                }
-                .padding(.bottom, 4)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    DoodleToggleRow(
-                        title: "Wake word listening",
-                        subtitle: "When enabled, Hush keeps the microphone listening in the background for your wake phrase (macOS will show the orange mic indicator).",
-                        isOn: wakeWordEnabledBinding,
-                        accent: HushTheme.brandAccent
-                    )
-
-                    if appState.wakeWordUsingBuiltInMic {
-                        HStack(spacing: 6) {
-                            Image(systemName: "laptopcomputer")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.6))
-                            Text("Using MacBook mic to protect Bluetooth audio")
-                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                                .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.68))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(DoodleTheme.Colors.paperWarm.opacity(0.7), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-
-                    if let error = appState.wakeWordStatusError {
-                        HStack(alignment: .top, spacing: 7) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11.5, weight: .bold))
-                                .foregroundStyle(DoodleTheme.Colors.coral)
-                                .padding(.top, 1)
-                            Text(error)
-                                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                .foregroundStyle(DoodleTheme.Colors.coral)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(DoodleTheme.Colors.surfaceCoral, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                }
-
-                DoodleRowDivider()
-
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Start trigger")
-                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(DoodleTheme.Colors.ink)
-                        Text("Starts dictation automatically when heard.")
-                            .font(.system(size: 12, weight: .medium, design: .rounded))
-                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
-                    }
-                    Spacer(minLength: 10)
-                    Text("“Hey Hush”")
-                        .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(DoodleTheme.Colors.ink)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(DoodleTheme.Colors.paperWarm, in: Capsule())
-                }
-                .padding(.vertical, 6)
-
-                DoodleRowDivider()
-
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Stop trigger")
-                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(DoodleTheme.Colors.ink)
-                        Text("Stripped automatically from the final transcript.")
-                            .font(.system(size: 12, weight: .medium, design: .rounded))
-                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
-                    }
-                    Spacer(minLength: 10)
-                    Text("“That's it Hush”")
-                        .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(DoodleTheme.Colors.ink)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(DoodleTheme.Colors.paperWarm, in: Capsule())
-                }
-                .padding(.vertical, 6)
-            }
-        }
-    }
-}
-
 // MARK: - Background & Startup Card
 
 private struct BackgroundAndStartupCard: View {
@@ -584,6 +634,71 @@ private struct BackgroundAndStartupCard: View {
 
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
+                        Text("Unload Idle Speech Model")
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink)
+                            .lineLimit(1)
+
+                        Text("Automatically frees RAM after inactivity. Reloads on your next shortcut press.")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 10)
+
+                    Picker("", selection: $appState.modelUnloadTimeout) {
+                        ForEach(ModelUnloadTimeout.allCases) { timeout in
+                            Text(timeout.displayName).tag(timeout)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 195)
+                }
+                .padding(.vertical, 8)
+
+                DoodleRowDivider()
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Recording Retention")
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink)
+                            .lineLimit(1)
+
+                        Text("How long to keep audio clips for Recent playback. Favorites are always kept.")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 10)
+
+                    Picker("", selection: $appState.recordingRetentionPeriod) {
+                        ForEach(RecordingRetentionPeriod.allCases) { period in
+                            Text(period.displayName).tag(period)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 165)
+
+                    DoodleCompactButton(
+                        title: "Folder",
+                        symbol: "folder",
+                        accent: DoodleTheme.Colors.paperWarm,
+                        height: 28
+                    ) {
+                        appState.openRecordingsFolder()
+                    }
+                }
+                .padding(.vertical, 8)
+
+                DoodleRowDivider()
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("Floating Pill Position")
                             .font(.system(size: 13.5, weight: .bold, design: .rounded))
                             .foregroundStyle(DoodleTheme.Colors.ink)
@@ -603,6 +718,34 @@ private struct BackgroundAndStartupCard: View {
                         height: 30
                     ) {
                         appState.resetPillPosition()
+                    }
+                }
+                .padding(.vertical, 8)
+
+                DoodleRowDivider()
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Setup Guide")
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink)
+                            .lineLimit(1)
+
+                        Text("Walk through permissions, model selection, and a quick mic test again.")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.64))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 10)
+
+                    DoodleCompactButton(
+                        title: "Run Setup",
+                        symbol: "arrow.counterclockwise",
+                        accent: DoodleTheme.Colors.surfaceButter,
+                        height: 30
+                    ) {
+                        appState.reopenOnboarding()
                     }
                 }
                 .padding(.vertical, 8)
@@ -1055,6 +1198,7 @@ private struct VocabularyRowView: View {
                 .toggleStyle(.switch)
                 .tint(HushTheme.brandAccent)
                 .controlSize(.small)
+                .accessibilityLabel("Enable \(entry.spoken)")
 
             Text(entry.kind.displayName)
                 .font(.system(size: 10.5, weight: .bold, design: .rounded))

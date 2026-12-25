@@ -465,7 +465,11 @@ struct OverviewView: View {
                         .frame(minHeight: 104, maxHeight: 170)
 
                     if scratchpadText.isEmpty {
-                        Text("Click here and press \(appState.primaryHotkeyBinding.displayString) to watch your words appear live…")
+                        Text(
+                            appState.isLiveTypingEnabled
+                                ? "Click here and press \(appState.primaryHotkeyBinding.displayString) to watch your words appear live…"
+                                : "Click here and press \(appState.primaryHotkeyBinding.displayString) to dictate your words…"
+                        )
                             .font(.system(size: 14, weight: .medium, design: .rounded))
                             .foregroundStyle(DoodleTheme.Colors.ink.opacity(0.42))
                             .padding(.horizontal, 17)
@@ -650,6 +654,7 @@ struct DoodleToggleRow: View {
                 .tint(accent)
                 .controlSize(.regular)
                 .disabled(isDisabled)
+                .accessibilityLabel(title)
         }
         .padding(.vertical, 9)
         .opacity(isDisabled ? 0.56 : 1.0)

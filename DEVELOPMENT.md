@@ -1,6 +1,6 @@
 # Hush — Development & Environment Guide
 
-**Status:** Phase 0 Baseline & Pre-Phase-1 Setup Guide (Workspace contains documentation only; zero Phase 1 source or project files exist yet.)
+**Status:** Active Development — Implemented v0.1.0 (historical Phase 0 baseline measurements below; key defaults updated to match current codebase)
 
 ---
 
@@ -80,7 +80,7 @@ Hush/
 │   ├── Core/
 │   │   ├── Audio/                      # AudioCaptureService
 │   │   ├── Coordinator/                # DictationCoordinator
-│   │   ├── History/                    # HistoryStore (atomic JSON <= 100)
+│   │   ├── History/                    # HistoryStore (atomic JSON <= 50 + optional .wav clips)
 │   │   ├── Input/                      # HotkeyService, TextInsertionService
 │   │   ├── Models/                     # ModelManager, ModelManifest
 │   │   ├── Permissions/                # PermissionsService
@@ -123,10 +123,10 @@ If Accessibility or Input Monitoring ever enters a stale state during developmen
 codesign -dv --verbose=4 /path/to/Hush.app
 codesign --display -r - /path/to/Hush.app
 
-# Reset TCC entries for Hush's bundle ID (replace with final Phase 1 bundle ID)
-tccutil reset Accessibility <bundle-id>
-tccutil reset ListenEvent <bundle-id>
-tccutil reset Microphone <bundle-id>
+# Reset TCC entries for Hush's bundle ID
+tccutil reset Accessibility com.hyder.Hush
+tccutil reset ListenEvent com.hyder.Hush
+tccutil reset Microphone com.hyder.Hush
 ```
 
 If System Settings still shows a stale entry after `tccutil reset`, remove Hush using the **`-`** button in **System Settings -> Privacy & Security -> Accessibility**, rebuild, and re-grant once.
@@ -173,12 +173,12 @@ xcodebuild -project Hush.xcodeproj -scheme Hush -configuration Debug -destinatio
 ### Recommended Test & QA Strategy for Phase 1+
 - **Automated Deterministic Unit Tests (`HushTests`):**
   - `DeterministicTextProcessor`: whitespace collapsing, punctuation spacing, `<unk>` / `▁` stripping, filler toggle behavior.
-  - `HistoryStore`: 100-entry FIFO eviction, atomic JSON write/reload, zero audio file creation.
+  - `HistoryStore`: 50-entry cap (Favorites preserved), atomic JSON write/reload, corrupt JSON backup, optional `.wav` retention & pruning.
   - `ModelManager`: disk-space preflight rejection, `.partial` resume handling, SHA-256 mismatch rejection, `.mlmodelc` structural validation, `isExcludedFromBackup` verification.
   - `DictationCoordinator`: state transitions using a mock `SpeechEngine` + mock `TextInsertionService` (short tap `< 0.3s`, `Esc` cancel, silent PCM rejection, Accessibility denied clipboard fallback).
   - `AudioCaptureService`: `AVAudioConverter` resampling tests using synthetic 48 kHz sine/PCM fixtures (or `BlackHole 2ch` virtual device if running local audio routing QA).
 - **Manual System Integration Checklist (Required on macOS Hardware):**
-  1. `⌘W` hides main window while menu-bar `NSStatusItem` & global `Right Command` push-to-talk keep working; Dock click reopens window; `⌘Q` exits cleanly.
+  1. `⌘W` hides main window while menu-bar `NSStatusItem` & global **`⌥ Space`** (toggle/hold) keep working; Dock click reopens window; `⌘Q` exits cleanly when not kept running in menu bar.
   2. Non-activating `FloatingHUDPanel` displays across Spaces and full-screen apps without stealing focus from target editors/terminals.
   3. Layout-aware `⌘V` inserts cleanly in TextEdit, Safari/Chrome, VS Code/Electron, and Terminal.app (including on Dvorak layout) and restores prior text/image clipboard without leaving transient entries in clipboard history.
   4. AirPods / Bluetooth input test verifies *Arming* -> *Listening* transition without clipping opening syllables and restores A2DP playback immediately upon release.

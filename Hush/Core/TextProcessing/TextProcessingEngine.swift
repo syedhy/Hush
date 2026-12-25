@@ -11,6 +11,7 @@ public struct TextProcessingOptions: Equatable, Hashable, Sendable, Codable {
     public var isPartial: Bool
     public var vocabularyEntries: [VocabularyEntry]
     public var voiceCommandsEnabled: Bool
+    public var appendTrailingSpace: Bool
 
     public init(
         isEnabled: Bool = true,
@@ -21,7 +22,8 @@ public struct TextProcessingOptions: Equatable, Hashable, Sendable, Codable {
         targetAppName: String? = nil,
         isPartial: Bool = false,
         vocabularyEntries: [VocabularyEntry] = [],
-        voiceCommandsEnabled: Bool = false
+        voiceCommandsEnabled: Bool = false,
+        appendTrailingSpace: Bool = false
     ) {
         self.isEnabled = isEnabled
         self.removeFillers = removeFillers
@@ -32,6 +34,7 @@ public struct TextProcessingOptions: Equatable, Hashable, Sendable, Codable {
         self.isPartial = isPartial
         self.vocabularyEntries = vocabularyEntries
         self.voiceCommandsEnabled = voiceCommandsEnabled
+        self.appendTrailingSpace = appendTrailingSpace
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -44,6 +47,7 @@ public struct TextProcessingOptions: Equatable, Hashable, Sendable, Codable {
         case isPartial
         case vocabularyEntries
         case voiceCommandsEnabled
+        case appendTrailingSpace
     }
 
     public init(from decoder: Decoder) throws {
@@ -57,6 +61,7 @@ public struct TextProcessingOptions: Equatable, Hashable, Sendable, Codable {
         self.isPartial = try container.decodeIfPresent(Bool.self, forKey: .isPartial) ?? false
         self.vocabularyEntries = try container.decodeIfPresent([VocabularyEntry].self, forKey: .vocabularyEntries) ?? []
         self.voiceCommandsEnabled = try container.decodeIfPresent(Bool.self, forKey: .voiceCommandsEnabled) ?? false
+        self.appendTrailingSpace = try container.decodeIfPresent(Bool.self, forKey: .appendTrailingSpace) ?? false
     }
 
     /// Standard V1 cleanup profile with deterministic punctuation, capitalization, and safe filler removal enabled.

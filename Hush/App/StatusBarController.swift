@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import os
 
 /// Manages Hush's persistent menu-bar item (`NSStatusItem`) and its native `NSMenu`.
 @MainActor
@@ -11,6 +12,41 @@ final class StatusBarController: NSObject, NSMenuDelegate, AppResource {
 
     private var statusItem: NSStatusItem?
     private var observationTask: Task<Void, Never>?
+
+    private final class ObservationSignal: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock<CheckedContinuation<Bool, Never>?>(initialState: nil)
+
+        @MainActor
+        func wait(setup: @MainActor () -> Void) async -> Bool {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let shouldResumeImmediately = lock.withLock { current -> Bool in
+                        if Task.isCancelled {
+                            return true
+                        }
+                        current = continuation
+                        return false
+                    }
+                    if shouldResumeImmediately {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    setup()
+                }
+            } onCancel: {
+                self.resume(false)
+            }
+        }
+
+        func resume(_ didChange: Bool) {
+            let pending = lock.withLock { current -> CheckedContinuation<Bool, Never>? in
+                let continuation = current
+                current = nil
+                return continuation
+            }
+            pending?.resume(returning: didChange)
+        }
+    }
 
     private let statusSummaryItem: NSMenuItem = {
         let item = NSMenuItem(title: "Hush — Ready", action: nil, keyEquivalent: "")
@@ -166,27 +202,34 @@ final class StatusBarController: NSObject, NSMenuDelegate, AppResource {
     private func startObservingState() {
         observationTask?.cancel()
         observationTask = Task { @MainActor [weak self] in
+            let signal = ObservationSignal()
             while !Task.isCancelled {
                 guard let self else { break }
-                let didChange = await withCheckedContinuation { continuation in
-                    withObservationTracking {
-                        _ = self.appState.dictationCoordinator.state
-                        _ = self.appState.hotkeyService.state
-                        _ = self.appState.speechEngineState
-                        _ = self.appState.permissionsService.isMicrophoneAuthorized
-                        _ = self.appState.permissionsService.isAccessibilityTrusted
-                        _ = self.appState.permissionsService.hasInputMonitoringAccess
-                        _ = self.appState.isMainWindowOpen
-                        _ = self.appState.isTerminating
-                        _ = self.appState.lastDictation
-                        _ = self.appState.primaryHotkeyBinding
-                    } onChange: {
-                        continuation.resume(returning: true)
+                let didChange = await signal.wait {
+                    self.trackObservedProperties {
+                        signal.resume(true)
                     }
                 }
                 guard didChange, !Task.isCancelled else { break }
                 self.updateStatusBarAppearance()
             }
+        }
+    }
+
+    private func trackObservedProperties(onChange: @escaping @Sendable () -> Void) {
+        withObservationTracking {
+            _ = appState.dictationCoordinator.state
+            _ = appState.hotkeyService.state
+            _ = appState.speechEngineState
+            _ = appState.permissionsService.isMicrophoneAuthorized
+            _ = appState.permissionsService.isAccessibilityTrusted
+            _ = appState.permissionsService.hasInputMonitoringAccess
+            _ = appState.isMainWindowOpen
+            _ = appState.isTerminating
+            _ = appState.lastDictation
+            _ = appState.primaryHotkeyBinding
+        } onChange: {
+            onChange()
         }
     }
 
@@ -224,11 +267,17 @@ final class StatusBarController: NSObject, NSMenuDelegate, AppResource {
                 return ("exclamationmark.triangle", "Hush — Accessibility Permission Needed for \(shortcut)", false)
             case .failed:
                 return ("exclamationmark.triangle", "Hush — Global Shortcut Unavailable", false)
-            case .active, .stopped:
-                if case .loading = appState.speechEngineState {
+            case .stopped:
+                return ("exclamationmark.triangle", "Hush — Global Shortcut Stopped", false)
+            case .active:
+                switch appState.speechEngineState {
+                case .loading:
                     return ("waveform", "Hush — Preparing Voice Model…", true)
+                case .failed:
+                    return ("exclamationmark.triangle", "Hush — Voice Model Unavailable", false)
+                case .unloaded, .ready, .transcribing:
+                    return ("waveform", "Ready — Press \(shortcut) to start or finish · Esc to cancel & copy", true)
                 }
-                return ("waveform", "Ready — Press \(shortcut) to start or finish · Esc to cancel & copy", true)
             }
         }
     }

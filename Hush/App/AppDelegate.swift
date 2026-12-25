@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var openMainWindowAction: (() -> Void)?
     private var openSettingsAction: (() -> Void)?
     private var isObservingWindowLifecycle = false
+    private var isSystemPoweringOff = false
     private var hasCompletedEngineUnload = false
     private var isUnloadingForTermination = false
     private(set) var isExplicitQuitRequested = false
@@ -60,9 +61,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState.dictationCoordinator.start()
         appState.hotkeyService.startIfAuthorized(allowListenOnlyFallback: false)
 
-        _ = appState.modelManager.checkLocalAvailability()
-        Task { @MainActor [weak self] in
-            await self?.appState.loadSpeechModelsIfReady()
+        if case .idle = appState.modelManager.state {
+            _ = appState.modelManager.checkLocalAvailability()
+        }
+        if appState.modelUnloadTimeout != .immediately {
+            Task { @MainActor [weak self] in
+                await self?.appState.loadSpeechModelsIfReady()
+            }
         }
         observeMainWindowLifecycle()
         promptOpenAtLoginIfNeeded()
@@ -80,16 +85,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if appState.keepRunningInMenuBar && !isExplicitQuitRequested {
+        let isAppleEventQuit: Bool = {
+            guard let event = NSAppleEventManager.shared().currentAppleEvent else { return false }
+            return event.eventClass == kCoreEventClass && event.eventID == kAEQuitApplication
+        }()
+        let shouldAllowTermination = isExplicitQuitRequested || isSystemPoweringOff || isAppleEventQuit
+
+        if appState.keepRunningInMenuBar && !shouldAllowTermination {
             appState.dictationCoordinator.cancelActiveDictation()
             appState.flushHistory()
             for window in NSApp.windows where window.identifier?.rawValue == "main" {
                 window.orderOut(nil)
             }
             appState.isMainWindowOpen = false
-        if appState.keepRunningInMenuBar {
-            NSApp.setActivationPolicy(.accessory)
-        }
             NSApp.setActivationPolicy(.accessory)
             return .terminateCancel
         }
@@ -122,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let center = NotificationCenter.default
             center.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
             center.removeObserver(self, name: NSWindow.didBecomeMainNotification, object: nil)
+            NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.willPowerOffNotification, object: nil)
             isObservingWindowLifecycle = false
         }
         appState.flushHistory()
@@ -138,15 +147,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             existing.makeKeyAndOrderFront(nil)
             appState.isMainWindowOpen = true
-        NSApp.setActivationPolicy(.regular)
             return
         }
         openMainWindowAction?()
         appState.isMainWindowOpen = true
-        NSApp.setActivationPolicy(.regular)
     }
 
     func openSettings() {
+        NSApp.setActivationPolicy(.regular)
         NSApp.activate()
         if let openSettingsAction {
             openSettingsAction()
@@ -164,11 +172,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func promptOpenAtLoginIfNeeded() {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-              appState.shouldPromptOpenAtLogin else {
+              appState.shouldPromptOpenAtLogin,
+              appState.hasCompletedOnboarding,
+              !appState.isShowingOnboarding else {
             return
         }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.appState.shouldPromptOpenAtLogin else { return }
+            guard let self,
+                  self.appState.shouldPromptOpenAtLogin,
+                  self.appState.hasCompletedOnboarding,
+                  !self.appState.isShowingOnboarding,
+                  !self.appState.isTerminating else {
+                return
+            }
             let alert = NSAlert()
             alert.alertStyle = .informational
             alert.messageText = "Open Hush at Login?"
@@ -198,7 +214,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWindow.didBecomeMainNotification,
             object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSystemWillPowerOff(_:)),
+            name: NSWorkspace.willPowerOffNotification,
+            object: nil
+        )
         isObservingWindowLifecycle = true
+    }
+
+    @objc private func handleSystemWillPowerOff(_ notification: Notification) {
+        isSystemPoweringOff = true
     }
 
     @objc private func handleWindowWillClose(_ notification: Notification) {

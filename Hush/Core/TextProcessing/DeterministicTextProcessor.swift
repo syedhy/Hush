@@ -80,20 +80,11 @@ public struct DeterministicTextProcessor: TextProcessingEngine, Sendable {
             working = Self.normalizePunctuationSpacing(in: working)
         }
 
-        let preserveLineBreaks = false
         var removedFillerCount = 0
         if options.removeFillers && !working.isEmpty {
-            let savedTrailingNewlines = preserveLineBreaks ? Self.trailingNewlineCount(in: working) : 0
             let fillerResult = Self.removeFillersAndStutters(in: working)
             working = fillerResult.text
             removedFillerCount = fillerResult.removedCount
-
-            if savedTrailingNewlines > 0 {
-                let currentTrailing = Self.trailingNewlineCount(in: working)
-                if currentTrailing < savedTrailingNewlines {
-                    working += String(repeating: "\n", count: savedTrailingNewlines - currentTrailing)
-                }
-            }
 
             if options.normalizePunctuation && !working.isEmpty {
                 working = Self.normalizePunctuationSpacing(in: working)
@@ -112,10 +103,10 @@ public struct DeterministicTextProcessor: TextProcessingEngine, Sendable {
             working = Self.appendTrailingPeriodIfNeeded(to: working)
         }
 
-        if preserveLineBreaks {
-            working = Self.trimHorizontalWhitespacePreservingLineBreaks(working)
-        } else {
-            working = working.trimmingCharacters(in: .whitespacesAndNewlines)
+        working = working.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if options.appendTrailingSpace && !options.isPartial && !working.isEmpty && !working.hasSuffix(" ") {
+            working.append(" ")
         }
 
         return TextProcessingResult(
@@ -128,47 +119,6 @@ public struct DeterministicTextProcessor: TextProcessingEngine, Sendable {
             didScratch: didScratch,
             appliedVoiceCommands: appliedVoiceCommands
         )
-    }
-
-    private static func trailingNewlineCount(in input: String) -> Int {
-        var count = 0
-        var idx = input.endIndex
-        while idx > input.startIndex {
-            let prev = input.index(before: idx)
-            if input[prev] == "\n" {
-                count += 1
-                idx = prev
-            } else {
-                break
-            }
-        }
-        return min(2, count)
-    }
-
-    private static func trimHorizontalWhitespacePreservingLineBreaks(_ input: String) -> String {
-        var result = input
-        while let first = result.first, first == " " || first == "\t" {
-            result.removeFirst()
-        }
-        while let last = result.last, last == " " || last == "\t" {
-            result.removeLast()
-        }
-        // Cap trailing newlines to at most two so repeated commands never produce excessive blank space.
-        var trailingNewlines = 0
-        var idx = result.endIndex
-        while idx > result.startIndex {
-            let prev = result.index(before: idx)
-            if result[prev] == "\n" {
-                trailingNewlines += 1
-                idx = prev
-            } else {
-                break
-            }
-        }
-        if trailingNewlines > 2 {
-            result = String(result[..<idx]) + "\n\n"
-        }
-        return result
     }
 
     // MARK: - Step 1: Artifacts & Whitespace

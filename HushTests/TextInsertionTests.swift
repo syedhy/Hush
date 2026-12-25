@@ -222,6 +222,7 @@ final class TextInsertionTests: XCTestCase {
         keyCodeResolver: MockKeyCodeResolver? = nil,
         eventPoster: MockPasteEventPoster? = nil,
         liveDeltaSender: MockLiveDeltaSender? = nil,
+        prePasteDelay: Duration = .zero,
         restoreGraceDuration: Duration = .milliseconds(10)
     ) -> (
         service: TextInsertionService,
@@ -245,6 +246,7 @@ final class TextInsertionTests: XCTestCase {
             pasteboard: pb,
             keyCodeResolver: keyResolver,
             pasteEventPoster: poster,
+            prePasteDelay: prePasteDelay,
             restoreGraceDuration: restoreGraceDuration,
             liveDeltaSender: deltaSender
         )
@@ -732,5 +734,93 @@ final class TextInsertionTests: XCTestCase {
         )
         await sut.service.eraseTypedCharacters(count: 5, expectedTarget: defaultTarget)
         XCTAssertEqual(sut.deltaSender.ops.count, 1)
+    }
+
+    func testPastePreferredBundleIDsIncludeChatGPTCodexAndClassic() {
+        let sut = makeSUT()
+
+        let codexTarget = TargetAppSnapshot(
+            processIdentifier: 2001,
+            bundleIdentifier: "com.openai.codex",
+            localizedName: "ChatGPT"
+        )
+        let classicTarget = TargetAppSnapshot(
+            processIdentifier: 2002,
+            bundleIdentifier: "com.openai.chat",
+            localizedName: "ChatGPT Classic"
+        )
+        let electronTarget = TargetAppSnapshot(
+            processIdentifier: 2003,
+            bundleIdentifier: "com.electron.someapp",
+            localizedName: "ElectronApp"
+        )
+
+        XCTAssertTrue(sut.service.shouldUseTransientPasteForLiveInsert(expectedTarget: codexTarget))
+        XCTAssertTrue(sut.service.shouldUseTransientPasteForLiveInsert(expectedTarget: classicTarget))
+        XCTAssertTrue(sut.service.shouldUseTransientPasteForLiveInsert(expectedTarget: electronTarget))
+        XCTAssertFalse(sut.service.shouldUseTransientPasteForLiveInsert(expectedTarget: defaultTarget))
+    }
+
+    func testApplyIncrementalDeltaUsesTransientPasteForChatGPTCodex() async {
+        let codexTarget = TargetAppSnapshot(
+            processIdentifier: 2001,
+            bundleIdentifier: "com.openai.codex",
+            localizedName: "ChatGPT"
+        )
+        let initialItems = MockPasteboard.textItems("prior clipboard")
+        let pasteboard = MockPasteboard(initialChangeCount: 3, initialItems: initialItems)
+        let sut = makeSUT(pasteboard: pasteboard, restoreGraceDuration: .milliseconds(10))
+        sut.frontmost.currentApp = codexTarget
+
+        let applied = await sut.service.applyIncrementalDelta(
+            eraseCount: 0,
+            insertText: "Hello ChatGPT",
+            expectedTarget: codexTarget
+        )
+
+        XCTAssertTrue(applied)
+        XCTAssertTrue(sut.deltaSender.ops.isEmpty)
+        XCTAssertEqual(sut.eventPoster.postedEvents.count, 1)
+        XCTAssertEqual(pasteboard.items, initialItems)
+    }
+
+    func testPrePasteDelayWaitsBeforePostingPasteShortcut() async {
+        let clock = ContinuousClock()
+        let start = clock.now
+        var elapsedAtPost: Duration?
+
+        let poster = MockPasteEventPoster()
+        poster.onPost = { _ in
+            elapsedAtPost = start.duration(to: clock.now)
+        }
+
+        let sut = makeSUT(
+            eventPoster: poster,
+            prePasteDelay: .milliseconds(40),
+            restoreGraceDuration: .zero
+        )
+
+        let outcome = await sut.service.insert("Delayed paste", expectedTarget: defaultTarget)
+        XCTAssertEqual(outcome, .pasted)
+        let measured = try? XCTUnwrap(elapsedAtPost)
+        XCTAssertGreaterThanOrEqual(measured ?? .zero, .milliseconds(30))
+    }
+
+    func testPersistClipboardSkipsTransientMarkersAndDoesNotRestore() async {
+        let initialItems = MockPasteboard.textItems("old clipboard")
+        let pasteboard = MockPasteboard(initialChangeCount: 8, initialItems: initialItems)
+        let sut = makeSUT(pasteboard: pasteboard, restoreGraceDuration: .milliseconds(10))
+
+        let outcome = await sut.service.insert(
+            "Final dictated text.",
+            expectedTarget: defaultTarget,
+            persistClipboard: true
+        )
+
+        XCTAssertEqual(outcome, .pasted)
+        XCTAssertEqual(sut.eventPoster.postedEvents.count, 1)
+        XCTAssertEqual(pasteboard.currentString, "Final dictated text.")
+        XCTAssertFalse(pasteboard.hasTransientMarkers)
+        XCTAssertEqual(pasteboard.writeHistory, [.persistent("Final dictated text.")])
     }
 }

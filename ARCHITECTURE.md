@@ -1,7 +1,7 @@
 # Hush — Technical Architecture
 
-**Status:** Phase 0 Architecture Specification (No source code written)  
-**Target Platform:** macOS `arm64` (Apple Silicon only), recommended deployment target `macOS 14.0` (Sonoma) *(open decision: `macOS 14.0` vs `15.0`)*  
+**Status:** Implemented v0.1.0 (updated for key divergences from original Phase 0 spec: default `⌥ Space` toggle mode, 50-entry history cap + optional 2-week local `.wav` retention, `isLiveTypingEnabled = false` default, 6-model catalog incl. Phonon 2.5 ANE, and optional macOS 26+ Apple Intelligence cleanup)  
+**Target Platform:** macOS `arm64` (Apple Silicon only), deployment target `macOS 14.0` (Sonoma) *(Compact Multilingual & Phonon 2.5 require macOS 15+; Apple Intelligence requires macOS 26+)*  
 **Primary Frameworks:** Swift, SwiftUI, AppKit, AVFoundation, Accelerate, CoreML, CoreGraphics, Carbon.HIToolbox, ApplicationServices, CryptoKit, FluidAudio (`e2097ea` / `0.18.7`)
 
 ---
@@ -28,7 +28,7 @@ flowchart LR
     subgraph Orchestration["Core Orchestration"]
         DC["DictationCoordinator"]
         SET["SettingsStore (UserDefaults)"]
-        HIST["HistoryStore (Atomic JSON <= 100)"]
+        HIST["HistoryStore (Atomic JSON <= 50 + opt. WAV)"]
     end
 
     subgraph Pipeline["Audio, Speech & Text Pipeline"]
@@ -87,7 +87,7 @@ Phase 0 audited Snaply's product documentation/UX and cloned Handy (`v0.10.3`, M
 | Source | Rejected Pattern | Technical Rationale for Hush V1 |
 |---|---|---|
 | **Handy** | `EngineSupervisor` self-spawning `--transcribe-worker` (`engine_supervisor/`) | Needed to bypass `ggml-metal` C++ static destructor crashes; CoreML/ANE Swift actors run cleanly in-process without IPC framing or dual-process TCC friction. |
-| **Handy** | `history.db` (SQLite) + saved 16 kHz `.wav` recordings (`managers/history.rs`) | Hush V1 caps history at 100 text entries with **zero permanent audio retention**; atomic `Codable` JSON (`< 100 KB`) eliminates SQLite schema migrations and disk audio footprint. |
+| **Handy** | `history.db` (SQLite) + saved 16 kHz `.wav` recordings (`managers/history.rs`) | Hush keeps JSON history (`<= 50` non-favorite entries, Favorites preserved) instead of SQLite, and stores optional local 16 kHz `.wav` clips in `~/Library/Application Support/Hush/recordings/` (default retention: **2 weeks**, opt-out via `"Don't save audio"`). |
 | **Handy** | `Apple Intelligence` / HTTP LLM post-processing (`apple_intelligence.rs`, `actions.rs`) | Deferred post-V1; `FoundationModels` requires `macOS 26.0+` and introduces latency, guardrails, and prompt-injection risks. |
 | **Snaply** | Bundling Meeting Notes, system audio capture, speaker diarization, local 5.25 GB Gemma 4 LLM, cloud API vault | Scope creep that drives multi-GB memory pressure (Snaply changelog `v0.1.67`/`v0.1.83`) and compromises V1 reliability and focus. |
 
@@ -315,8 +315,8 @@ FluidAudio's built-in `FileDownloader` shares `~/Library/Application Support/Flu
 |---|---|---|---|
 | **1** | **Single V1 Speech Model** | **Parakeet Ultra** (`parakeet-ultra-coreml`, **632.16 MB**, 25 EU langs, `CC-BY-4.0`) | Pinned HuggingFace manifest, `~1.6 GB` 2.5x download preflight, ANE execution. |
 | **2** | **Minimum macOS Target** | **`macOS 14.0` (Sonoma)** | `MACOSX_DEPLOYMENT_TARGET: 14.0` in `project.yml`. |
-| **3** | **V1 Shortcut Trigger Mode** | **Push-to-Talk (Hold)**, configurable at onboarding/settings | `DictationCoordinator` hold-to-dictate flow. |
-| **4** | **Default Push-to-Talk Key** | **`Right Command`** (with `Option + Space` and other presets configurable) | Default shortcut preset in `SettingsStore` and `HotkeyService`. |
+| **3** | **Default Shortcut Trigger Mode** | **Press to toggle** (configurable to **Hold to talk**) | `AppState.shortcutActivationMode` & `HotkeyService.triggerMode`. |
+| **4** | **Default Global Hotkey** | **`⌥ Space`** (with `Right Command`, `Fn`, `Right Option`, and custom presets) | Default shortcut binding in `HotkeyService`. |
 | **5** | **Dock Visibility Preference** | **`.regular`** (Dock icon visible) | Predictable `⌘Q` and Dock-reopen behavior. |
 | **6** | **Filler-Word Cleanup Default** | **ON by default** (toggleable in Settings) | `DeterministicTextProcessor` enables conservative filler removal by default. |
 | **7** | **Hush App Source License** | **MIT License** | Compatible with FluidAudio (`traits: []`, Apache-2.0), Silero VAD (`MIT`), and Parakeet (`CC-BY-4.0` with attribution). |

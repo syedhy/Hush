@@ -28,7 +28,9 @@ final class FloatingHUDPanel: NSPanel {
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
         isMovable = true
-        isMovableByWindowBackground = true
+        // SwiftUI's `DragGesture` (with `FloatingHUDHostingView.mouseDownCanMoveWindow = false`)
+        // owns dragging so clicks on notice buttons are never hijacked by AppKit window movement.
+        isMovableByWindowBackground = false
         isReleasedWhenClosed = false
         animationBehavior = .none
         ignoresMouseEvents = false

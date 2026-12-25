@@ -1,4 +1,5 @@
 import Foundation
+import os
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
@@ -67,6 +68,7 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
         deterministic: DeterministicTextProcessor = DeterministicTextProcessor(),
         timeoutSeconds: TimeInterval = ContextualAITextProcessor.defaultTimeoutSeconds,
         availabilityProvider: (@Sendable () -> Bool)? = nil,
+        prewarmOnInit: Bool = false,
         aiResponder: AIResponder? = nil
     ) {
         self.deterministic = deterministic
@@ -74,7 +76,7 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
         self.availabilityProvider = availabilityProvider
         self.customResponder = aiResponder
 
-        if aiResponder == nil, availabilityProvider == nil, Self.isSystemModelAvailable {
+        if prewarmOnInit, aiResponder == nil, availabilityProvider == nil, Self.isSystemModelAvailable {
             scheduleStandbyPrewarm()
         }
     }
@@ -191,20 +193,85 @@ public final class ContextualAITextProcessor: TextProcessingEngine, @unchecked S
             throw ContextualAIError.timedOut
         }
 
-        return try await withThrowingTaskGroup(of: String.self) { group in
-            group.addTask {
-                try await operation()
-            }
-            group.addTask {
-                try await Task.sleep(for: .seconds(timeout))
-                throw ContextualAIError.timedOut
-            }
+        struct TimeoutRaceState: Sendable {
+            var didResume: Bool = false
+            var cancelledBeforeStart: Bool = false
+            var workerTask: Task<Void, Never>? = nil
+            var timerTask: Task<Void, Never>? = nil
+            var continuation: CheckedContinuation<String, Error>? = nil
+        }
+        let raceState = OSAllocatedUnfairLock(initialState: TimeoutRaceState())
 
-            guard let first = try await group.next() else {
-                throw ContextualAIError.timedOut
+        @Sendable func finish(_ result: Result<String, Error>) {
+            let (cont, worker, timer) = raceState.withLock { state -> (CheckedContinuation<String, Error>?, Task<Void, Never>?, Task<Void, Never>?) in
+                let w = state.workerTask
+                let t = state.timerTask
+                state.workerTask = nil
+                state.timerTask = nil
+                if state.didResume {
+                    return (nil, w, t)
+                }
+                state.didResume = true
+                let c = state.continuation
+                state.continuation = nil
+                return (c, w, t)
             }
-            group.cancelAll()
-            return first
+            worker?.cancel()
+            timer?.cancel()
+            cont?.resume(with: result)
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let cancelImmediately = raceState.withLock { state -> Bool in
+                    if state.cancelledBeforeStart || state.didResume {
+                        state.didResume = true
+                        return true
+                    }
+                    state.continuation = continuation
+                    return false
+                }
+                if cancelImmediately {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+
+                let workerTask = Task.detached(priority: .userInitiated) {
+                    do {
+                        let output = try await operation()
+                        finish(.success(output))
+                    } catch {
+                        finish(.failure(error))
+                    }
+                }
+
+                let timerTask = Task.detached(priority: .userInitiated) {
+                    do {
+                        try await Task.sleep(for: .seconds(timeout))
+                    } catch {
+                        return
+                    }
+                    finish(.failure(ContextualAIError.timedOut))
+                }
+
+                let shouldCancelTasks = raceState.withLock { state -> Bool in
+                    if state.didResume || state.cancelledBeforeStart {
+                        return true
+                    }
+                    state.workerTask = workerTask
+                    state.timerTask = timerTask
+                    return false
+                }
+                if shouldCancelTasks {
+                    workerTask.cancel()
+                    timerTask.cancel()
+                }
+            }
+        } onCancel: {
+            raceState.withLock { state in
+                state.cancelledBeforeStart = true
+            }
+            finish(.failure(CancellationError()))
         }
     }
 

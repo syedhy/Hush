@@ -152,7 +152,7 @@ final class SpeechEngineTests: XCTestCase {
             rms: 0.001,
             vadProbabilities: [(false, 0.10), (false, 0.28), (false, 0.05)]
         )
-        XCTAssertEqual(vadHit.sampleRange, 96..<12_192)
+        XCTAssertEqual(vadHit.sampleRange, 0..<15_392)
         XCTAssertFalse(vadHit.usedFallback)
 
         // Quiet/Bluetooth speech below 0.28 VAD threshold still decodes via Parakeet when samples >= 6_400 and rms >= 0.0012.
@@ -342,7 +342,7 @@ final class SpeechEngineTests: XCTestCase {
 
     func testAllCatalogManifestsIntegrityAndFriendlyMetadata() {
         let choices = ASRModelChoice.allChoices
-        XCTAssertEqual(choices.count, 5)
+        XCTAssertEqual(choices.count, 6)
         XCTAssertEqual(Set(choices.map(\.id)).count, choices.count)
         XCTAssertEqual(ASRModelChoice.defaultChoice.id, "parakeet-ultra-coreml")
 
@@ -359,6 +359,8 @@ final class SpeechEngineTests: XCTestCase {
             XCTAssertTrue(choice.manifest.files.contains { $0.relativePath == "parakeet_vocab.json" })
         }
 
+        XCTAssertEqual(ModelManifest.phonon25.totalSizeBytes, 358_129_436)
+        XCTAssertEqual(ModelManifest.phonon25.files.count, 18)
         XCTAssertEqual(ModelManifest.parakeetV2.totalSizeBytes, 464_413_247)
         XCTAssertEqual(ModelManifest.parakeetV2.files.count, 21)
         XCTAssertEqual(ModelManifest.parakeetV3.totalSizeBytes, 483_105_645)
@@ -435,6 +437,7 @@ final class SpeechEngineTests: XCTestCase {
 
     func testFluidAudioSpeechEngineModelVersionMapping() {
         XCTAssertEqual(FluidAudioSpeechEngine.asrModelVersion(for: ModelManifest.parakeetUltra.id), .ultra)
+        XCTAssertEqual(FluidAudioSpeechEngine.asrModelVersion(for: ModelManifest.phonon25.id), .phonon25)
         XCTAssertEqual(FluidAudioSpeechEngine.asrModelVersion(for: ModelManifest.parakeetV2.id), .v2)
         XCTAssertEqual(FluidAudioSpeechEngine.asrModelVersion(for: ModelManifest.parakeetV3.id), .v3)
         XCTAssertEqual(FluidAudioSpeechEngine.asrModelVersion(for: ModelManifest.parakeetRedux.id), .redux)
@@ -444,6 +447,32 @@ final class SpeechEngineTests: XCTestCase {
 
         let inferredURL = URL(fileURLWithPath: "/tmp/Models/parakeet-tdt-0.6b-v2-coreml/abc123")
         XCTAssertEqual(FluidAudioSpeechEngine.inferModelID(from: inferredURL), ModelManifest.parakeetV2.id)
+    }
+
+    func testPlanLongFormChunksScoresTrailingOpenSilenceGapSpanningMaxCut() {
+        let sr = 16_000
+        let sampleCount = sr * 60 // 60 s > 40 s max chunk
+        // Place silence starting at 32 s and staying open past maxCut (40 s).
+        // With the open-gap scoring fix, the cut uses the last in-window sample (36 s),
+        // scoring the open 32..36 s gap and cutting cleanly at its 34 s midpoint.
+        let vadEntries: [(offsetSample: Int, probability: Float)] = [
+            (sr * 20, 0.9),
+            (sr * 30, 0.9),
+            (sr * 32, 0.05),
+            (sr * 36, 0.02),
+            (sr * 41, 0.01)
+        ]
+
+        let chunks = FluidAudioSpeechEngine.planLongFormChunks(
+            sampleCount: sampleCount,
+            vadProbabilities: vadEntries
+        )
+
+        XCTAssertEqual(chunks.count, 2)
+        XCTAssertEqual(chunks[0].lowerBound, 0)
+        XCTAssertEqual(chunks[0].upperBound, sr * 34)
+        XCTAssertEqual(chunks[1].lowerBound, sr * 34)
+        XCTAssertEqual(chunks[1].upperBound, sampleCount)
     }
 
     // MARK: - AudioFileTranscriber

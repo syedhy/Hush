@@ -90,7 +90,6 @@ struct FloatingHUDView: View {
                         .contentShape(shape)
                 }
             }
-            .gesture(pillDragGesture)
             // Generous 24pt outer padding keeps the soft drop shadow unclipped inside the borderless NSPanel.
             .padding(.horizontal, 24)
             .padding(.vertical, 24)
@@ -140,6 +139,8 @@ struct FloatingHUDView: View {
                     .stroke(Self.ink, lineWidth: 2)
             )
             .shadow(color: Self.ink.opacity(0.14), radius: 10, x: 0, y: 4)
+            .contentShape(shape)
+            .gesture(pillDragGesture)
     }
 
     private var isNoticePhase: Bool {
@@ -186,6 +187,8 @@ struct FloatingHUDView: View {
                 .foregroundStyle(Self.ink.opacity(0.65))
                 .fixedSize()
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Starting dictation")
     }
 
     private func listeningContent(elapsedSeconds: TimeInterval) -> some View {
@@ -205,6 +208,9 @@ struct FloatingHUDView: View {
                 .foregroundStyle(Self.ink)
                 .fixedSize()
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Listening")
+        .accessibilityValue(Self.formatDuration(elapsedSeconds))
     }
 
     private var processingContent: some View {
@@ -216,6 +222,8 @@ struct FloatingHUDView: View {
                 .foregroundStyle(Self.ink)
                 .lineLimit(1)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Finishing dictation")
     }
 
     private func successContent(message: String) -> some View {
@@ -237,6 +245,8 @@ struct FloatingHUDView: View {
 
             Spacer(minLength: 0)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(message)
     }
 
     private func noticeContent(
@@ -303,7 +313,8 @@ struct FloatingHUDView: View {
                         .contentShape(Capsule())
                     }
                     .buttonStyle(DoodlePressStyle())
-                    .accessibilityLabel("Copy transcript")
+                    .accessibilityLabel(copiedNoticeFeedback ? "Copied transcript" : "Copy transcript")
+                    .accessibilityHint("Copies the recovered dictation text to the clipboard")
                 }
 
                 dismissXButton(accessibilityLabel: "Dismiss notice", help: "Dismiss") {
@@ -532,9 +543,8 @@ private final class DragCursorTrackingView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        if !isDragging {
-            NSCursor.arrow.set()
-        }
+        // Do not force NSCursor.arrow.set() here; AppKit automatically restores
+        // the underlying app's cursor (e.g. an I-beam in a text field).
     }
 
     private func updateCursorIfPointerInside() {

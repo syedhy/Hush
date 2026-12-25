@@ -70,7 +70,7 @@ final class MediaPlaybackService: MediaPlaybackControlling {
     typealias ScriptExecutor = @Sendable (_ script: String, _ timeout: Duration) async -> MediaScriptResult
 
     static let isEnabledDefaultsKey = "hush.mediaPlayback.autoPauseEnabled"
-    nonisolated static let defaultPauseTimeout: Duration = .milliseconds(220)
+    nonisolated static let defaultPauseTimeout: Duration = .milliseconds(450)
     nonisolated static let defaultResumeTimeout: Duration = .milliseconds(500)
 
     var isEnabled: Bool {
@@ -165,6 +165,11 @@ final class MediaPlaybackService: MediaPlaybackControlling {
                     newlyPaused.insert(app)
                 }
             case .timedOut:
+                if app.isBrowser {
+                    // Browser resume JS only plays elements explicitly tagged with `data-hush-paused`,
+                    // so tracking timed-out browsers is safe and recovers if pause landed right before SIGTERM.
+                    newlyPaused.insert(app)
+                }
                 logger.debug("Pause query timed out for \(app.displayName, privacy: .public)")
             case .failed(let message):
                 if app.isBrowser && Self.isJavaScriptAppleEventsDisabled(message) {
@@ -348,87 +353,98 @@ final class MediaPlaybackService: MediaPlaybackControlling {
         }
     }
 
-    /// Executes `/usr/bin/osascript -e <script>` asynchronously with a strict timeout.
+    /// Executes `/usr/bin/osascript -e <script>` asynchronously with a strict timeout and task cancellation support.
     nonisolated static func runAppleScript(_ script: String, timeout: Duration) async -> MediaScriptResult {
-        await withCheckedContinuation { continuation in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-e", script]
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script]
 
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
 
-            let context = ScriptProcessContext(
-                process: process,
-                stdoutPipe: stdoutPipe,
-                stderrPipe: stderrPipe
-            )
+        let context = ScriptProcessContext(
+            process: process,
+            stdoutPipe: stdoutPipe,
+            stderrPipe: stderrPipe
+        )
 
-            struct ScriptRunState: Sendable {
-                var didResume: Bool = false
-                var timeoutTask: Task<Void, Never>? = nil
-            }
-            let runState = OSAllocatedUnfairLock(initialState: ScriptRunState())
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                struct ScriptRunState: Sendable {
+                    var didResume: Bool = false
+                    var timeoutTask: Task<Void, Never>? = nil
+                }
+                let runState = OSAllocatedUnfairLock(initialState: ScriptRunState())
 
-            @Sendable func finish(_ result: MediaScriptResult) {
-                let (shouldResume, pendingTask) = runState.withLock { state -> (Bool, Task<Void, Never>?) in
-                    let task = state.timeoutTask
-                    state.timeoutTask = nil
-                    if state.didResume {
-                        return (false, task)
+                @Sendable func finish(_ result: MediaScriptResult) {
+                    let (shouldResume, pendingTask) = runState.withLock { state -> (Bool, Task<Void, Never>?) in
+                        let task = state.timeoutTask
+                        state.timeoutTask = nil
+                        if state.didResume {
+                            return (false, task)
+                        }
+                        state.didResume = true
+                        return (true, task)
                     }
-                    state.didResume = true
-                    return (true, task)
+                    pendingTask?.cancel()
+                    if shouldResume {
+                        continuation.resume(returning: result)
+                    }
                 }
-                pendingTask?.cancel()
-                if shouldResume {
-                    continuation.resume(returning: result)
+
+                process.terminationHandler = { terminated in
+                    if terminated.terminationStatus == 0 {
+                        let data = context.stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                        let output = String(data: data, encoding: .utf8) ?? ""
+                        finish(.output(output))
+                    } else {
+                        let data = context.stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                        let errorText = String(data: data, encoding: .utf8)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(terminated.terminationStatus)"
+                        finish(.failed(errorText))
+                    }
                 }
-            }
 
-            process.terminationHandler = { terminated in
-                if terminated.terminationStatus == 0 {
-                    let data = context.stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                    let output = String(data: data, encoding: .utf8) ?? ""
-                    finish(.output(output))
-                } else {
-                    let data = context.stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errorText = String(data: data, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(terminated.terminationStatus)"
-                    finish(.failed(errorText))
-                }
-            }
-
-            do {
-                try process.run()
-            } catch {
-                finish(.failed(error.localizedDescription))
-                return
-            }
-
-            let timeoutTask = Task.detached(priority: .userInitiated) {
-                do {
-                    try await Task.sleep(for: timeout)
-                } catch {
+                if Task.isCancelled {
+                    finish(.timedOut)
                     return
                 }
-                if context.process.isRunning {
-                    context.process.terminate()
-                }
-                finish(.timedOut)
-            }
 
-            let cancelImmediately = runState.withLock { state -> Bool in
-                if state.didResume {
-                    return true
+                do {
+                    try process.run()
+                } catch {
+                    finish(.failed(error.localizedDescription))
+                    return
                 }
-                state.timeoutTask = timeoutTask
-                return false
+
+                let timeoutTask = Task.detached(priority: .userInitiated) {
+                    do {
+                        try await Task.sleep(for: timeout)
+                    } catch {
+                        return
+                    }
+                    if context.process.isRunning {
+                        context.process.terminate()
+                    }
+                    finish(.timedOut)
+                }
+
+                let cancelImmediately = runState.withLock { state -> Bool in
+                    if state.didResume {
+                        return true
+                    }
+                    state.timeoutTask = timeoutTask
+                    return false
+                }
+                if cancelImmediately {
+                    timeoutTask.cancel()
+                }
             }
-            if cancelImmediately {
-                timeoutTask.cancel()
+        } onCancel: {
+            if context.process.isRunning {
+                context.process.terminate()
             }
         }
     }

@@ -191,4 +191,61 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(afterWeek2.wordsDictated, 3)
         XCTAssertEqual(afterWeek2.dictationCount, 1)
     }
+
+    func testCorruptHistoryFileIsBackedUpWithCorruptSuffix() throws {
+        let url = makeTempURL()
+        let store = HistoryStore(fileURL: url)
+        try Data("{corrupt json".utf8).write(to: url)
+
+        XCTAssertTrue(store.load().isEmpty)
+
+        let dir = url.deletingLastPathComponent()
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil
+        ))?.map(\.lastPathComponent) ?? []
+        XCTAssertTrue(
+            files.contains { $0.hasPrefix("history.json.corrupt-") },
+            "Expected corrupt backup file in \(files)"
+        )
+    }
+
+    func testDeleteRecordingRejectsPathTraversalAttempts() throws {
+        let historyURL = makeTempURL()
+        let dir = historyURL.deletingLastPathComponent()
+        let recordingsDir = dir.appendingPathComponent("recordings", isDirectory: true)
+        try FileManager.default.createDirectory(at: recordingsDir, withIntermediateDirectories: true)
+
+        let outsideFile = dir.appendingPathComponent("secret.wav")
+        try Data("keep".utf8).write(to: outsideFile)
+
+        let store = HistoryStore(fileURL: historyURL, recordingsDirectoryURL: recordingsDir)
+        store.deleteRecording(named: "../secret.wav")
+        store.deleteRecording(named: "nested/secret.wav")
+        store.deleteRecording(named: "..")
+        store.deleteRecording(named: "/")
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outsideFile.path))
+        XCTAssertNil(store.recordingURL(for: "../secret.wav"))
+        XCTAssertNil(store.recordingURL(for: "nested/secret.wav"))
+    }
+
+    func testEncodePCM16WAVClampsNaNToZero() throws {
+        let samples: [Float] = [Float.nan, 0.0, 1.0, -1.0, Float.infinity, -Float.infinity]
+        let wav = try XCTUnwrap(HistoryStore.encodePCM16WAV(samples: samples, sampleRate: 16_000))
+        XCTAssertEqual(wav.count, 44 + samples.count * 2)
+
+        func readSample(_ index: Int) -> Int16 {
+            wav.withUnsafeBytes { bytes in
+                bytes.loadUnaligned(fromByteOffset: 44 + index * 2, as: Int16.self).littleEndian
+            }
+        }
+
+        XCTAssertEqual(readSample(0), 0, "NaN must clamp to 0 rather than +32767")
+        XCTAssertEqual(readSample(1), 0)
+        XCTAssertEqual(readSample(2), Int16.max)
+        XCTAssertEqual(readSample(3), -Int16.max)
+        XCTAssertEqual(readSample(4), 0, "+Infinity non-finite must clamp to 0")
+        XCTAssertEqual(readSample(5), 0, "-Infinity non-finite must clamp to 0")
+    }
 }

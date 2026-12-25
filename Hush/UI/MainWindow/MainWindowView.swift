@@ -326,10 +326,10 @@ struct StatusPill: View {
                 .frame(width: 7.5, height: 7.5)
                 .scaleEffect(isPulsing && pulse ? 1.25 : 0.92)
                 .onAppear {
-                    guard isPulsing else { return }
-                    withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
-                        pulse = true
-                    }
+                    updatePulseAnimation(isPulsing)
+                }
+                .onChange(of: isPulsing) { _, nextValue in
+                    updatePulseAnimation(nextValue)
                 }
 
             Text(label)
@@ -345,6 +345,18 @@ struct StatusPill: View {
             Capsule()
                 .stroke(DoodleTheme.Colors.ink.opacity(0.16), lineWidth: DoodleTheme.Stroke.hairline)
         )
+    }
+
+    private func updatePulseAnimation(_ shouldPulse: Bool) {
+        if shouldPulse {
+            withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.15)) {
+                pulse = false
+            }
+        }
     }
 }
 
@@ -429,7 +441,6 @@ struct MainWindowView: View {
     let appDelegate: AppDelegate
 
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
     @State private var copiedFileResultFeedback = false
 
     var body: some View {
@@ -459,7 +470,7 @@ struct MainWindowView: View {
         .animation(.easeOut(duration: 0.16), value: appState.isAudioDropTargeted)
         .animation(.easeOut(duration: 0.2), value: shouldShowFileTranscriptionBanner)
         .preferredColorScheme(.light)
-        .frame(minWidth: 580, idealWidth: 860, minHeight: 520, idealHeight: 680)
+        .frame(minWidth: 640, idealWidth: 860, minHeight: 540, idealHeight: 680)
         .onDrop(of: [.fileURL], isTargeted: $appState.isAudioDropTargeted) { providers in
             handleDroppedProviders(providers)
         }
@@ -469,11 +480,15 @@ struct MainWindowView: View {
                     openWindow(id: "main")
                 },
                 openSettings: {
-                    openSettings()
+                    appState.selectedSection = .settings
+                    appDelegate.openMainWindow()
                 }
             )
             appState.isMainWindowOpen = true
             appState.audioCaptureService.refreshInputDevices()
+        }
+        .sheet(isPresented: $appState.isShowingOnboarding) {
+            OnboardingView(appState: appState)
         }
     }
 
@@ -777,7 +792,7 @@ struct MainWindowView: View {
         case .diagnostics:
             DiagnosticsView(appState: appState)
         case .settings:
-            SettingsPlaceholderView(appState: appState)
+            SettingsPlaceholderView(appState: appState, showsPaperBackground: false)
         }
     }
 
@@ -871,6 +886,7 @@ private struct TopTabPillButton: View {
             .contentShape(Capsule())
         }
         .buttonStyle(DoodlePressStyle())
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onHover { hovering in
             isHovering = hovering
         }

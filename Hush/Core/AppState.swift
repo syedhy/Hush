@@ -85,6 +85,12 @@ final class AppState {
     private static let soundEffectsEnabledDefaultsKey = "hush.soundEffects.isEnabled"
     private static let selectedInputDeviceUIDDefaultsKey = "hush.audio.selectedInputDeviceUID"
     private static let keepRunningInMenuBarDefaultsKey = "hush.lifecycle.keepRunningInMenuBar"
+    private static let modelUnloadTimeoutDefaultsKey = "hush.models.unloadTimeout"
+    private static let recordingRetentionDefaultsKey = "hush.history.recordingRetention"
+    private static let appendTrailingSpaceDefaultsKey = "hush.textCleanup.appendTrailingSpace"
+    private static let shortcutActivationDefaultsKey = "hush.hotkey.activationMode"
+    private static let onboardingCompletedDefaultsKey = "hush.onboarding.completed"
+    private static let onboardingStepDefaultsKey = "hush.onboarding.step"
     static let maxRecentDictations = 50
 
     var selectedSection: NavigationSection = .overview
@@ -167,6 +173,47 @@ final class AppState {
         }
     }
 
+    var appendTrailingSpace: Bool {
+        didSet {
+            userDefaults.set(appendTrailingSpace, forKey: Self.appendTrailingSpaceDefaultsKey)
+        }
+    }
+
+    var modelUnloadTimeout: ModelUnloadTimeout {
+        didSet {
+            userDefaults.set(modelUnloadTimeout.rawValue, forKey: Self.modelUnloadTimeoutDefaultsKey)
+            touchModelActivity()
+        }
+    }
+
+    var recordingRetentionPeriod: RecordingRetentionPeriod {
+        didSet {
+            userDefaults.set(recordingRetentionPeriod.rawValue, forKey: Self.recordingRetentionDefaultsKey)
+            pruneExpiredRecordings()
+        }
+    }
+
+    var shortcutActivationMode: ShortcutActivationPreference {
+        didSet {
+            userDefaults.set(shortcutActivationMode.rawValue, forKey: Self.shortcutActivationDefaultsKey)
+            hotkeyService.triggerMode = shortcutActivationMode.triggerMode
+        }
+    }
+
+    var hasCompletedOnboarding: Bool {
+        didSet {
+            userDefaults.set(hasCompletedOnboarding, forKey: Self.onboardingCompletedDefaultsKey)
+        }
+    }
+
+    var onboardingStepIndex: Int {
+        didSet {
+            userDefaults.set(onboardingStepIndex, forKey: Self.onboardingStepDefaultsKey)
+        }
+    }
+
+    var isShowingOnboarding: Bool = false
+
     var selectedInputDeviceUID: String? {
         didSet {
             if let selectedInputDeviceUID, !selectedInputDeviceUID.isEmpty {
@@ -230,34 +277,10 @@ final class AppState {
         hudController.viewModel.liveTranscriptPreview
     }
 
-    // MARK: - Hands-Free Wake Word (Opt-In)
-
-    var wakeWordEnabled: Bool {
-        wakeWordService.isEnabled
-    }
-
-    var wakeWordPhrase: String {
-        get { wakeWordService.wakePhrase }
-        set { wakeWordService.wakePhrase = newValue }
-    }
-
-    var wakeWordStatusError: String? {
-        wakeWordService.statusError
-    }
-
-    var wakeWordIsListening: Bool {
-        wakeWordService.isListening
-    }
-
-    var wakeWordUsingBuiltInMic: Bool {
-        wakeWordService.usingBuiltInMicForBluetoothProtection
-    }
-
     // MARK: - Services
 
     let permissionsService: PermissionsService
     let audioCaptureService: AudioCaptureService
-    let wakeWordService: WakeWordService
     let modelManager: ModelManager
     let speechEngine: any SpeechEngine
     let hotkeyService: any HotkeyControlling
@@ -277,11 +300,16 @@ final class AppState {
     private let userDefaults: UserDefaults
     @ObservationIgnored
     private var fileTranscriptionTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var fileTranscriptionTaskID: UUID?
+    @ObservationIgnored
+    private var idleUnloadWatcherTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var lastModelActivityDate: Date = Date()
 
     init(
         permissionsService: PermissionsService? = nil,
         audioCaptureService: AudioCaptureService? = nil,
-        wakeWordService: WakeWordService? = nil,
         modelManager: ModelManager? = nil,
         speechEngine: any SpeechEngine = FluidAudioSpeechEngine(),
         hotkeyService: (any HotkeyControlling)? = nil,
@@ -297,7 +325,6 @@ final class AppState {
     ) {
         let resolvedPermissions = permissionsService ?? PermissionsService()
         let resolvedAudioCapture = audioCaptureService ?? AudioCaptureService()
-        let resolvedWakeWordService = wakeWordService ?? WakeWordService(userDefaults: userDefaults)
         let resolvedModelManager = modelManager ?? ModelManager(userDefaults: userDefaults)
         let resolvedHotkeyService = hotkeyService ?? HotkeyService(
             permissionsService: resolvedPermissions,
@@ -332,6 +359,18 @@ final class AppState {
         self.voiceCommandsEnabled = userDefaults.object(forKey: Self.voiceCommandsEnabledDefaultsKey) as? Bool ?? true
         self.isLiveTypingEnabled = userDefaults.object(forKey: Self.liveTypingEnabledDefaultsKey) as? Bool ?? false
         self.isSoundEffectsEnabled = userDefaults.object(forKey: Self.soundEffectsEnabledDefaultsKey) as? Bool ?? true
+        self.appendTrailingSpace = userDefaults.object(forKey: Self.appendTrailingSpaceDefaultsKey) as? Bool ?? false
+        let savedUnloadRaw = userDefaults.string(forKey: Self.modelUnloadTimeoutDefaultsKey) ?? ""
+        self.modelUnloadTimeout = ModelUnloadTimeout(rawValue: savedUnloadRaw) ?? .defaultValue
+        let savedRetentionRaw = userDefaults.string(forKey: Self.recordingRetentionDefaultsKey) ?? ""
+        self.recordingRetentionPeriod = RecordingRetentionPeriod(rawValue: savedRetentionRaw) ?? .defaultValue
+        let savedActivationRaw = userDefaults.string(forKey: Self.shortcutActivationDefaultsKey) ?? ""
+        let resolvedActivation = ShortcutActivationPreference(rawValue: savedActivationRaw) ?? .toggle
+        self.shortcutActivationMode = resolvedActivation
+        resolvedHotkeyService.triggerMode = resolvedActivation.triggerMode
+        let completedOnboarding = userDefaults.object(forKey: Self.onboardingCompletedDefaultsKey) as? Bool ?? false
+        self.hasCompletedOnboarding = completedOnboarding
+        self.onboardingStepIndex = userDefaults.integer(forKey: Self.onboardingStepDefaultsKey)
 
         let savedInputDeviceUID = userDefaults.string(forKey: Self.selectedInputDeviceUIDDefaultsKey)
         let normalizedInputDeviceUID = (savedInputDeviceUID?.isEmpty == false) ? savedInputDeviceUID : nil
@@ -342,7 +381,6 @@ final class AppState {
 
         self.permissionsService = resolvedPermissions
         self.audioCaptureService = resolvedAudioCapture
-        self.wakeWordService = resolvedWakeWordService
         self.modelManager = resolvedModelManager
         self.speechEngine = speechEngine
         self.hotkeyService = resolvedHotkeyService
@@ -386,7 +424,7 @@ final class AppState {
                 weakSelf?.voiceCommandsEnabled ?? true
             },
             isLiveTypingEnabled: {
-                weakSelf?.isLiveTypingEnabled ?? true
+                weakSelf?.isLiveTypingEnabled ?? false
             },
             onSpeechEngineStateChange: { newState in
                 weakSelf?.speechEngineState = newState
@@ -394,34 +432,138 @@ final class AppState {
             onRecordCompleted: { record in
                 weakSelf?.recordCompleted(record)
             },
+            onSaveAudioRecordingAsync: { recordID, samples, sampleRate, timestamp in
+                weakSelf?.saveRecordingAsync(
+                    forRecordID: recordID,
+                    samples: samples,
+                    sampleRate: sampleRate,
+                    timestamp: timestamp
+                )
+            },
+            onTurnFinished: {
+                weakSelf?.handleDictationTurnFinished()
+            },
             onCopyRecoveryText: { text in
                 weakSelf?.copyTextToClipboard(text)
-            },
-            wakeWordService: resolvedWakeWordService,
-            wakeWordPhrase: {
-                weakSelf?.wakeWordPhrase ?? WakeWordService.defaultWakePhrase
             }
         )
-        resolvedWakeWordService.onWakePhraseDetected = {
-            weakSelf?.startDictationFromWakeWord()
-        }
         weakSelf = self
+        self.isShowingOnboarding = !completedOnboarding && loadedHistory.isEmpty && !resolvedModelManager.checkLocalAvailability()
+        self.startIdleUnloadWatcher()
     }
 
-    // MARK: - Wake Word Controls
+    // MARK: - Smart Idle Model Unloading
 
-    func setWakeWordEnabled(_ enabled: Bool) async {
-        if enabled {
-            _ = await wakeWordService.requestAuthorizationAndStart()
-        } else {
-            wakeWordService.isEnabled = false
-            wakeWordService.stop()
+    func touchModelActivity() {
+        lastModelActivityDate = Date()
+    }
+
+    private func handleDictationTurnFinished() {
+        touchModelActivity()
+        scheduleImmediateUnloadIfNeeded()
+    }
+
+    private func scheduleImmediateUnloadIfNeeded() {
+        guard !isTerminating,
+              modelUnloadTimeout == .immediately,
+              !dictationCoordinator.isBusy,
+              !isTranscribingFile else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self,
+                  !self.isTerminating,
+                  self.modelUnloadTimeout == .immediately,
+                  !self.dictationCoordinator.isBusy,
+                  !self.isTranscribingFile else {
+                return
+            }
+            await self.unloadSpeechModels()
         }
     }
 
-    func startDictationFromWakeWord() {
-        guard !dictationCoordinator.isBusy else { return }
-        dictationCoordinator.toggleDictation()
+    private func saveRecordingAsync(
+        forRecordID recordID: UUID,
+        samples: [Float],
+        sampleRate: Double,
+        timestamp: Date
+    ) {
+        guard recordingRetentionPeriod.shouldSaveAudio, !samples.isEmpty else {
+            return
+        }
+        let store = historyStore
+        Task.detached(priority: .utility) { [weak self] in
+            guard let fileName = store.saveRecording(
+                samples: samples,
+                sampleRate: sampleRate,
+                timestamp: timestamp
+            ) else {
+                return
+            }
+            await MainActor.run { [weak self] in
+                guard let self else {
+                    store.deleteRecording(named: fileName)
+                    return
+                }
+                guard self.recordingRetentionPeriod.shouldSaveAudio,
+                      let index = self.recentDictations.firstIndex(where: { $0.id == recordID }) else {
+                    store.deleteRecording(named: fileName)
+                    return
+                }
+                self.recentDictations[index].audioFileName = fileName
+                if self.lastDictation?.id == recordID {
+                    self.lastDictation = self.recentDictations[index]
+                }
+                self.historyStore.save(self.recentDictations)
+            }
+        }
+    }
+
+    private func startIdleUnloadWatcher() {
+        idleUnloadWatcherTask?.cancel()
+        idleUnloadWatcherTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(10))
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled, let self, !self.isTerminating else { break }
+
+                let timeout = self.modelUnloadTimeout
+                // `.immediately` is handled right after a dictation finishes, never on the timer.
+                guard timeout != .immediately, let limitSeconds = timeout.timeoutSeconds else {
+                    continue
+                }
+
+                if self.dictationCoordinator.isBusy || self.isTranscribingFile {
+                    self.touchModelActivity()
+                    continue
+                }
+
+                guard case .ready = self.speechEngineState else {
+                    continue
+                }
+
+                let idleSeconds = Date().timeIntervalSince(self.lastModelActivityDate)
+                if idleSeconds >= limitSeconds {
+                    await self.unloadSpeechModels()
+                }
+            }
+        }
+    }
+
+    // MARK: - Onboarding Helpers
+
+    func completeOnboarding() {
+        hasCompletedOnboarding = true
+        onboardingStepIndex = 0
+        isShowingOnboarding = false
+    }
+
+    func reopenOnboarding() {
+        onboardingStepIndex = 0
+        isShowingOnboarding = true
     }
 
     // MARK: - Login Item Helpers
@@ -518,13 +660,75 @@ final class AppState {
     // MARK: - History & Weekly Stats
 
     func recordCompleted(_ record: LastDictationRecord) {
+        touchModelActivity()
         lastDictation = record
         recentDictations.insert(record, at: 0)
         if recentDictations.count > Self.maxRecentDictations {
-            recentDictations.removeLast(recentDictations.count - Self.maxRecentDictations)
+            var excess = recentDictations.count - Self.maxRecentDictations
+            var idx = recentDictations.count - 1
+            while excess > 0 && idx >= 0 {
+                if !recentDictations[idx].isFavorite {
+                    let dropped = recentDictations.remove(at: idx)
+                    historyStore.deleteRecording(named: dropped.audioFileName)
+                    excess -= 1
+                }
+                idx -= 1
+            }
         }
         historyStore.save(recentDictations)
         weeklyStats = historyStore.recordDictatedText(record.finalText, at: record.timestamp)
+        pruneExpiredRecordings()
+        scheduleImmediateUnloadIfNeeded()
+    }
+
+    func toggleFavorite(id: UUID) {
+        guard let index = recentDictations.firstIndex(where: { $0.id == id }) else { return }
+        recentDictations[index].isFavorite.toggle()
+        if lastDictation?.id == id {
+            lastDictation = recentDictations[index]
+        }
+        historyStore.save(recentDictations)
+    }
+
+    func deleteRecentDictation(id: UUID) {
+        guard let index = recentDictations.firstIndex(where: { $0.id == id }) else { return }
+        let removed = recentDictations.remove(at: index)
+        historyStore.deleteRecording(named: removed.audioFileName)
+        if lastDictation?.id == id {
+            lastDictation = recentDictations.first
+        }
+        historyStore.save(recentDictations)
+    }
+
+    func openRecordingsFolder() {
+        historyStore.ensureRecordingsDirectoryExists()
+        NSWorkspace.shared.open(historyStore.recordingsDirectoryURL)
+    }
+
+    func recordingURL(for record: LastDictationRecord) -> URL? {
+        historyStore.recordingURL(for: record.audioFileName)
+    }
+
+    func pruneExpiredRecordings() {
+        let updated = historyStore.pruneRecordings(
+            in: recentDictations,
+            retention: recordingRetentionPeriod
+        )
+        if updated != recentDictations {
+            recentDictations = updated
+            if let currentLastID = lastDictation?.id {
+                lastDictation = recentDictations.first(where: { $0.id == currentLastID }) ?? recentDictations.first
+            }
+            historyStore.save(recentDictations)
+        }
+    }
+
+    func retranscribeRecentDictation(id: UUID) {
+        guard let record = recentDictations.first(where: { $0.id == id }),
+              let audioURL = recordingURL(for: record) else {
+            return
+        }
+        transcribeAudioFile(at: audioURL)
     }
 
     func refreshWeeklyStats() {
@@ -534,7 +738,7 @@ final class AppState {
     func clearRecentDictations() {
         recentDictations.removeAll()
         lastDictation = nil
-        historyStore.clear()
+        historyStore.clear(includeRecordings: true)
     }
 
     func flushHistory() {
@@ -552,7 +756,8 @@ final class AppState {
             capitalizeSentences: isCleanupEnabled,
             useContextualAI: isContextualAIEnabled,
             vocabularyEntries: vocabularyEntries,
-            voiceCommandsEnabled: voiceCommandsEnabled
+            voiceCommandsEnabled: voiceCommandsEnabled,
+            appendTrailingSpace: appendTrailingSpace
         )
     }
 
@@ -565,6 +770,10 @@ final class AppState {
     func selectAndLoadModel(_ id: String) async {
         guard !dictationCoordinator.isBusy else {
             modelActionError = "Finish or cancel your active dictation before switching models."
+            return
+        }
+        guard !isTranscribingFile else {
+            modelActionError = "Finish or cancel your active audio file transcription before switching models."
             return
         }
         guard !isSwitchingModel else { return }
@@ -585,6 +794,7 @@ final class AppState {
                     modelID: id
                 )
                 speechEngineState = await speechEngine.state
+                touchModelActivity()
             }
         } catch {
             if previousModelID != id {
@@ -602,6 +812,7 @@ final class AppState {
             modelManager.refreshInstalledModels()
             if id == modelManager.selectedModelID,
                !dictationCoordinator.isBusy,
+               !isTranscribingFile,
                case let .ready(asrDirectory, vadModelDirectory) = modelManager.state {
                 speechEngineState = .loading
                 try await speechEngine.loadModels(
@@ -610,12 +821,14 @@ final class AppState {
                     modelID: id
                 )
                 speechEngineState = await speechEngine.state
+                touchModelActivity()
             }
         } catch ModelManagerError.cancelled {
             return
         } catch is CancellationError {
             return
         } catch {
+            speechEngineState = await speechEngine.state
             modelActionError = error.localizedDescription
         }
     }
@@ -643,6 +856,8 @@ final class AppState {
             return
         }
 
+        let taskID = UUID()
+        fileTranscriptionTaskID = taskID
         isTranscribingFile = true
         fileTranscriptionProgress = 0
         fileTranscriptionResult = nil
@@ -651,8 +866,13 @@ final class AppState {
         fileTranscriptionTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.isTranscribingFile = false
-                self.fileTranscriptionTask = nil
+                if self.fileTranscriptionTaskID == taskID {
+                    self.isTranscribingFile = false
+                    self.fileTranscriptionTask = nil
+                    self.fileTranscriptionTaskID = nil
+                    self.touchModelActivity()
+                    self.scheduleImmediateUnloadIfNeeded()
+                }
             }
 
             do {
@@ -703,13 +923,14 @@ final class AppState {
                 self.fileTranscriptionResult = completedResult
                 self.fileTranscriptionProgress = 1.0
 
+                // File transcription saves directly to Recent without modifying the clipboard.
                 let record = LastDictationRecord(
                     rawText: rawResult.text,
                     finalText: finalText,
                     didApplyCleanup: processed.didApplyCleanup,
                     usedFallback: processed.usedFallback,
                     didApplyContextualAI: processed.didApplyContextualAI,
-                    outcome: .copiedToClipboard(.pasteEventFailed),
+                    outcome: .pasted,
                     timestamp: Date()
                 )
                 self.recordCompleted(record)
@@ -724,8 +945,10 @@ final class AppState {
     func cancelFileTranscription() {
         fileTranscriptionTask?.cancel()
         fileTranscriptionTask = nil
+        fileTranscriptionTaskID = nil
         isTranscribingFile = false
         fileTranscriptionProgress = 0
+        scheduleImmediateUnloadIfNeeded()
     }
 
     func clearFileTranscriptionResult() {
@@ -768,6 +991,7 @@ final class AppState {
                 modelID: modelManager.selectedModelID
             )
             speechEngineState = await speechEngine.state
+            touchModelActivity()
         } catch {
             speechEngineState = await speechEngine.state
             throw error
@@ -785,6 +1009,9 @@ final class AppState {
     }
 
     func unloadSpeechModels() async {
+        guard !dictationCoordinator.isBusy, !isTranscribingFile else {
+            return
+        }
         await speechEngine.unload()
         speechEngineState = await speechEngine.state
     }
@@ -837,8 +1064,9 @@ final class AppState {
     func tearDownResources() {
         guard !isTerminating else { return }
         isTerminating = true
+        idleUnloadWatcherTask?.cancel()
+        idleUnloadWatcherTask = nil
         cancelFileTranscription()
-        wakeWordService.stop()
         for resource in registeredResources.reversed() {
             resource.stopAndCleanUp()
         }
